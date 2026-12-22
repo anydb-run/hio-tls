@@ -91,21 +91,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hio"
-version = "0.2.4"
-dependencies = [
- "hio_buf",
- "hio_exec",
- "hio_linux",
- "hio_linux_sys",
- "hio_mac",
- "hio_macro",
- "hio_slab",
- "hio_trait",
- "hio_win",
-]
-
-[[package]]
 name = "hio_buf"
 version = "0.2.4"
 dependencies = [
@@ -120,14 +105,16 @@ name = "hio_cert"
 version = "0.2.2"
 dependencies = [
  "graviola-quic",
- "hio",
  "hio_buf",
  "hio_cert_trait",
  "hio_exec",
  "hio_fixture",
+ "hio_linux",
+ "hio_mac",
  "hio_signal",
  "hio_sync",
  "hio_tls",
+ "hio_trait",
  "ihash",
  "log",
  "rustls",
@@ -224,10 +211,6 @@ dependencies = [
  "hio_trait",
  "libc",
 ]
-
-[[package]]
-name = "hio_macro"
-version = "0.2.0"
 
 [[package]]
 name = "hio_mock"
@@ -352,17 +335,6 @@ dependencies = [
  "hio_slab",
  "hio_trait",
  "libc",
-]
-
-[[package]]
-name = "hio_win"
-version = "0.2.2"
-dependencies = [
- "hio_queue",
- "hio_slab",
- "hio_trait",
- "ihash",
- "windows-sys 0.101.0",
 ]
 
 [[package]]

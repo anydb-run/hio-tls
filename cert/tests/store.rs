@@ -15,13 +15,37 @@ use std::{
 };
 
 use graviola_quic::hashing::{Hash, HashOutput, Sha256};
-use hio::rt::Runtime;
 use hio_cert::{CertStore, CertStoreCfg, Clock, EvictPolicy};
 use hio_cert_trait::{CertBundle, CertLoader, CertScope, ExpiredCert};
-use hio_exec::{join, sleep, timeout, yield_now};
+use hio_exec::{Executor, join, sleep, timeout, yield_now};
+#[cfg(target_os = "linux")]
+use hio_linux::{LinuxDriver as PlatDriver, LinuxWake as PlatWake};
+#[cfg(target_os = "macos")]
+use hio_mac::{MacDriver as PlatDriver, MacWake as PlatWake};
 use hio_signal::ShutdownFlag;
 use hio_tls::SniResolve;
+use hio_trait::{DriverCfg, IoResult};
 use ihash::{HashMap, HashMapExt};
+
+/// Minimal single-core runtime wrapper backed by the native platform driver.
+struct Runtime {
+  driver: Rc<PlatDriver>,
+  _wake: PlatWake,
+}
+
+impl Runtime {
+  fn new() -> IoResult<Self> {
+    let (driver, wake) = PlatDriver::new(&DriverCfg::new())?;
+    Ok(Self {
+      driver,
+      _wake: wake,
+    })
+  }
+
+  fn block_on<F: Future>(&self, fut: F) -> F::Output {
+    Executor::new(Rc::clone(&self.driver)).block_on(fut)
+  }
+}
 
 /// Mock wall clock that only moves when a test advances it.
 #[derive(Clone)]

@@ -9,11 +9,16 @@
   reason = "the example prints its result to stdout"
 )]
 
-use std::error::Error;
+use std::{error::Error, rc::Rc};
 
-use hio::rt::Runtime;
 use hio_cert::{CertStore, CertStoreCfg, StaticCert, SystemClock};
 use hio_cert_trait::{CertBundle, CertScope};
+use hio_exec::Executor;
+#[cfg(target_os = "linux")]
+use hio_linux::LinuxDriver as PlatDriver;
+#[cfg(target_os = "macos")]
+use hio_mac::MacDriver as PlatDriver;
+use hio_trait::DriverCfg;
 
 fn main() -> Result<(), Box<dyn Error>> {
   let bundle = CertBundle::der(
@@ -29,7 +34,8 @@ fn main() -> Result<(), Box<dyn Error>> {
       .with_alpn_quic(vec![b"h3".to_vec()]),
   );
 
-  Runtime::new()?.block_on(async {
+  let (driver, _wake) = PlatDriver::new(&DriverCfg::new())?;
+  Executor::new(Rc::clone(&driver)).block_on(async {
     let tcp = store
       .resolve_tcp(Some("localhost"))
       .await
