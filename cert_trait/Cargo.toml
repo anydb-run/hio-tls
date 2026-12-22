@@ -1,0 +1,31 @@
+
+[package]
+name = "hio_cert_trait"
+version = "0.1.1"
+readme = "README.md"
+description = "Certificate loader contract for hio: scope-aware bundles, expiry fingerprints and native async load and remove hooks"
+keywords = ["certificate", "trait", "tls", "loader", "async"]
+categories = ["network-programming", "cryptography"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
+
+[dev-dependencies.hio_test_support]
+path = "../../core/test/test_support"
+version = "0.1.0"
