@@ -6,21 +6,66 @@ use std::{rc::Rc, time::SystemTime};
 use hio_cert_trait::{CertLoader, CertScope};
 use ihash::HashMap;
 
-use super::{Block, Entry, EvictPolicy, Expired, Inner, Key, Place, Site, SlotRef, state::State};
+use super::{
+  Block, CacheKey, Entry, EvictPolicy, EvictedLog, Expired, Inner, Key, Place, Site, SlotRef,
+  state::State,
+};
 use crate::{Clock, host::wildcard_suffix};
+
+/// Records any live S3-FIFO eviction when `S3Fifo` drops a slot on capacity trim.
+pub(super) struct EvictGuard {
+  /// Cache partition owning the slot.
+  place: Place,
+  /// Host or wildcard suffix key.
+  key: Key,
+  /// Insertion generation; `0` means explicitly removed or disarmed.
+  epoch: u64,
+  /// Pending eviction log drained immediately after `S3Fifo::insert`.
+  evicted: EvictedLog,
+}
+
+impl EvictGuard {
+  /// Disarms the guard before an explicit removal drops it.
+  #[inline]
+  pub(super) fn disarm(&mut self) {
+    self.epoch = 0;
+  }
+}
+
+impl Drop for EvictGuard {
+  fn drop(&mut self) {
+    if self.epoch != 0 {
+      self
+        .evicted
+        .borrow_mut()
+        .push((self.place, Rc::clone(&self.key), self.epoch));
+    }
+  }
+}
 
 impl State {
   /// Adds one slot to the configured eviction policy.
   pub(super) fn policy_insert(&mut self, slot: SlotRef, entry: &Rc<Entry>) {
     match self.policy {
       EvictPolicy::S3Fifo => {
-        if self.main_cap > 0 && self.ghost_set.remove(&*slot.key).is_some() {
-          self.main.push_back(slot);
-          self.trim_main();
-        } else {
-          self.small.push_back(slot);
-          self.trim_small();
+        if self.max_cert_cnt == 0 {
+          return;
         }
+        let guard = EvictGuard {
+          place: slot.place,
+          key: Rc::clone(&slot.key),
+          epoch: slot.epoch,
+          evicted: Rc::clone(&self.evicted),
+        };
+        let _ = self.s3fifo.insert(
+          CacheKey {
+            place: slot.place,
+            key: slot.key,
+          },
+          guard,
+          1,
+        );
+        self.drain_s3fifo_evicted();
       }
       EvictPolicy::Lru => {
         let seq = self.next_seq();
@@ -31,41 +76,16 @@ impl State {
     }
   }
 
-  /// Keeps the S3-FIFO small queue within its bound.
-  fn trim_small(&mut self) {
-    while self.small.len() > self.small_cap {
-      let Some(slot) = self.small.pop_front() else {
-        break;
+  /// Removes any map entries evicted during the last `S3Fifo::insert`.
+  fn drain_s3fifo_evicted(&mut self) {
+    let mut evicted = self.evicted.borrow_mut();
+    for (place, key, epoch) in evicted.drain(..) {
+      let map = match place {
+        Place::Exact => &mut self.exact,
+        Place::Wild => &mut self.wild,
       };
-      let Some(entry) = self.slot_entry(&slot) else {
-        continue;
-      };
-      if entry.freq.get() > 0 && self.main_cap > 0 {
-        entry.freq.set(entry.freq.get() - 1);
-        self.main.push_back(slot);
-        self.trim_main();
-      } else {
-        self.evict_slot(&slot);
-        self.ghost_push(slot.key);
-      }
-    }
-  }
-
-  /// Keeps the S3-FIFO main queue within its bound.
-  fn trim_main(&mut self) {
-    while self.main.len() > self.main_cap {
-      let Some(slot) = self.main.pop_front() else {
-        break;
-      };
-      let Some(entry) = self.slot_entry(&slot) else {
-        continue;
-      };
-      if entry.freq.get() > 0 {
-        entry.freq.set(entry.freq.get() - 1);
-        self.main.push_back(slot);
-      } else {
-        self.evict_slot(&slot);
-        self.ghost_push(slot.key);
+      if map.get(&*key).is_some_and(|entry| entry.epoch == epoch) {
+        map.remove(&*key);
       }
     }
   }
@@ -107,28 +127,8 @@ impl State {
     {
       return;
     }
-    let entry = map.remove(&*slot.key);
-    if let Some(entry) = entry {
+    if let Some(entry) = map.remove(&*slot.key) {
       self.unlink_lru(&entry);
-    }
-  }
-
-  /// Records an evicted key so a returning scan entry enters the main queue.
-  fn ghost_push(&mut self, key: Key) {
-    if self.ghost_cap == 0 || self.ghost_set.contains_key(&key) {
-      return;
-    }
-    self.ghost_epoch = self.ghost_epoch.wrapping_add(1);
-    let epoch = self.ghost_epoch;
-    self.ghost_set.insert(Rc::clone(&key), epoch);
-    self.ghost.push_back((key, epoch));
-    while self.ghost.len() > self.ghost_cap {
-      let Some((old, old_epoch)) = self.ghost.pop_front() else {
-        break;
-      };
-      if self.ghost_set.get(&*old) == Some(&old_epoch) {
-        self.ghost_set.remove(&*old);
-      }
     }
   }
 
@@ -161,29 +161,13 @@ impl State {
     expired
   }
 
-  /// Drops expired negative answers and stale policy queue items.
+  /// Drops expired negative answers.
   fn compact(&mut self, now: SystemTime) {
     self.neg.retain(|_, neg| neg.until > now);
     let neg_key = mem::take(&mut self.neg_queue);
     self.neg_queue = neg_key
       .into_iter()
       .filter(|(key, epoch)| self.neg.get(&**key).is_some_and(|neg| neg.epoch == *epoch))
-      .collect();
-
-    let small = mem::take(&mut self.small);
-    self.small = small
-      .into_iter()
-      .filter(|slot| self.slot_entry(slot).is_some())
-      .collect();
-    let main = mem::take(&mut self.main);
-    self.main = main
-      .into_iter()
-      .filter(|slot| self.slot_entry(slot).is_some())
-      .collect();
-    let ghost = mem::take(&mut self.ghost);
-    self.ghost = ghost
-      .into_iter()
-      .filter(|(key, epoch)| self.ghost_set.get(&**key) == Some(epoch))
       .collect();
   }
 

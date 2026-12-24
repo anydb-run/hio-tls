@@ -1,6 +1,6 @@
 //! Cache state, lookups, negative answers and insertions for `CertStore`.
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use std::{
   collections::{BTreeMap, VecDeque},
   rc::Rc,
@@ -9,11 +9,12 @@ use std::{
 
 use hio_cert_trait::CertScope;
 use ihash::{HashMap, HashMapExt};
+use s3fifo::S3Fifo;
 
 use super::{
-  Block, Entry, EvictPolicy, FREQ_MAX, Key, Load, Lookup, NEG_QUEUE_FACTOR, NEG_QUEUE_SLACK,
-  NegEntry, Place, Site, SlotRef,
-  evict::{expired_of, site_of},
+  Block, CacheKey, Entry, EvictPolicy, EvictedLog, Key, Load, Lookup, NEG_QUEUE_FACTOR,
+  NEG_QUEUE_SLACK, NegEntry, Place, Site, SlotRef,
+  evict::{EvictGuard, expired_of, site_of},
 };
 use crate::{CertStoreCfg, bundle::Prepared, host::wildcard_suffix};
 
@@ -23,12 +24,6 @@ pub(super) struct State {
   pub(super) policy: EvictPolicy,
   /// Bound on exact and wildcard entries.
   pub(super) max_cert_cnt: usize,
-  /// Small queue bound of S3-FIFO.
-  pub(super) small_cap: usize,
-  /// Main queue bound of S3-FIFO.
-  pub(super) main_cap: usize,
-  /// Ghost queue bound of S3-FIFO.
-  pub(super) ghost_cap: usize,
   /// Bound on negative answers.
   pub(super) max_neg_cnt: usize,
   /// Bound on live and stale negative queue items together.
@@ -43,16 +38,10 @@ pub(super) struct State {
   pub(super) wild: HashMap<Key, Rc<Entry>>,
   /// Host-less or default-scoped entry.
   pub(super) default: Option<Rc<Entry>>,
-  /// S3-FIFO small queue.
-  pub(super) small: VecDeque<SlotRef>,
-  /// S3-FIFO main queue.
-  pub(super) main: VecDeque<SlotRef>,
-  /// S3-FIFO ghost keys with the epoch they entered, in eviction order.
-  pub(super) ghost: VecDeque<(Key, u64)>,
-  /// S3-FIFO ghost membership with the epoch of the live queue item.
-  pub(super) ghost_set: HashMap<Key, u64>,
-  /// Epoch counter of ghost admissions.
-  pub(super) ghost_epoch: u64,
+  /// S3-FIFO admission, frequency, and ghost tracker.
+  pub(super) s3fifo: S3Fifo<CacheKey, EvictGuard>,
+  /// Keys evicted from `s3fifo` awaiting removal from `exact`/`wild`.
+  pub(super) evicted: EvictedLog,
   /// LRU index keyed by touch sequence, one item per live entry.
   pub(super) lru: BTreeMap<u64, SlotRef>,
   /// Negative answers.
@@ -70,22 +59,13 @@ pub(super) struct State {
 impl State {
   /// Builds an empty cache from `cfg`.
   pub(super) fn new(cfg: &CertStoreCfg) -> Self {
-    // A cache of at most one slot keeps every entry in the small queue: a main
-    // queue without capacity would evict each admission, including the entry
-    // that just entered it. The ghost queue only feeds main, so it disappears
-    // with it.
-    let (small_cap, main_cap) = if cfg.max_cert_cnt <= 1 {
-      (cfg.max_cert_cnt, 0)
-    } else {
-      let small_cap = (cfg.max_cert_cnt / 10).max(1);
-      (small_cap, cfg.max_cert_cnt - small_cap)
+    let s3_cap = match cfg.evict {
+      EvictPolicy::S3Fifo => cfg.max_cert_cnt.max(1),
+      EvictPolicy::Lru => 1,
     };
     Self {
       policy: cfg.evict,
       max_cert_cnt: cfg.max_cert_cnt,
-      small_cap,
-      main_cap,
-      ghost_cap: main_cap,
       max_neg_cnt: cfg.max_neg_cnt,
       max_neg_queue: cfg
         .max_neg_cnt
@@ -96,11 +76,8 @@ impl State {
       exact: HashMap::new(),
       wild: HashMap::new(),
       default: None,
-      small: VecDeque::new(),
-      main: VecDeque::new(),
-      ghost: VecDeque::new(),
-      ghost_set: HashMap::new(),
-      ghost_epoch: 0,
+      s3fifo: S3Fifo::new(s3_cap),
+      evicted: Rc::new(RefCell::new(Vec::new())),
       lru: BTreeMap::new(),
       neg: HashMap::new(),
       neg_queue: VecDeque::new(),
@@ -159,10 +136,7 @@ impl State {
   pub(super) fn touch(&mut self, key: Key, place: Place, entry: &Rc<Entry>) {
     match self.policy {
       EvictPolicy::S3Fifo => {
-        let freq = entry.freq.get();
-        if freq < FREQ_MAX {
-          entry.freq.set(freq + 1);
-        }
+        let _ = self.s3fifo.get(&CacheKey { place, key });
       }
       EvictPolicy::Lru => {
         let seq = self.next_seq();
@@ -181,14 +155,22 @@ impl State {
 
   /// Removes one entry from the map it lives in.
   pub(super) fn remove(&mut self, place: Place, key: &str) -> Option<Rc<Entry>> {
-    let entry = match place {
-      Place::Exact => self.exact.remove(key),
-      Place::Wild => self.wild.remove(key),
+    let (owned_key, entry) = match place {
+      Place::Exact => self.exact.remove_entry(key)?,
+      Place::Wild => self.wild.remove_entry(key)?,
     };
-    if let Some(entry) = &entry {
-      self.unlink_lru(entry);
+    match self.policy {
+      EvictPolicy::S3Fifo => {
+        if let Some(mut guard) = self.s3fifo.remove(&CacheKey {
+          place,
+          key: owned_key,
+        }) {
+          guard.disarm();
+        }
+      }
+      EvictPolicy::Lru => self.unlink_lru(&entry),
     }
-    entry
+    Some(entry)
   }
 
   /// Hands out the next LRU touch sequence.
@@ -275,7 +257,6 @@ impl State {
       sha256: prepared.sha256,
       loaded_host: loaded_host.map(Box::from),
       epoch,
-      freq: Cell::new(0),
       touch: Cell::new(0),
       last_use: Cell::new(now),
     });

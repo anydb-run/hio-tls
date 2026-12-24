@@ -26,15 +26,15 @@ use crate::{
 /// Host key of the cache, normalized to lower case; the empty key is the
 /// host-less request.
 type Key = Rc<str>;
-/// Highest touch count S3-FIFO keeps per entry.
-const FREQ_MAX: u8 = 3;
+/// Evicted S3-FIFO slots buffered until `insert` drains them from `exact`/`wild`.
+type EvictedLog = Rc<RefCell<Vec<(Place, Key, u64)>>>;
 /// Allow stale queue items between negative cache sweeps.
 const NEG_QUEUE_FACTOR: usize = 2;
 /// Extra queue space for small negative caches.
 const NEG_QUEUE_SLACK: usize = 64;
 
 /// Where an entry lives in the cache.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Place {
   /// Exact host name.
   Exact,
@@ -42,7 +42,16 @@ enum Place {
   Wild,
 }
 
-/// Slot an entry occupies, with the generation that makes queue items unique.
+/// Hashable identity of an entry inside [`S3Fifo`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+  /// Map the key belongs to.
+  place: Place,
+  /// Normalized host or wildcard suffix.
+  key: Key,
+}
+
+/// Slot reference retained by the LRU touch index.
 #[derive(Clone)]
 struct SlotRef {
   /// Map key.
@@ -77,8 +86,6 @@ struct Entry {
   loaded_host: Option<Box<str>>,
   /// Insertion generation.
   epoch: u64,
-  /// S3-FIFO reuse count.
-  freq: Cell<u8>,
   /// LRU touch sequence, or zero before the entry enters the index.
   touch: Cell<u64>,
   /// Last time the entry served a request.

@@ -24,7 +24,6 @@ fn dummy_entry(epoch: u64) -> Rc<Entry> {
     sha256: [0; 32],
     loaded_host: None,
     epoch,
-    freq: Cell::new(0),
     touch: Cell::new(0),
     last_use: Cell::new(SystemTime::UNIX_EPOCH),
   })
@@ -127,4 +126,35 @@ fn the_negative_queue_stays_bounded_without_a_sweep() {
   }
   assert!(state.neg.len() <= 2);
   assert!(state.neg_queue.len() <= state.max_neg_queue);
+}
+
+#[test]
+fn s3fifo_stays_in_sync_across_ten_thousand_evictions_invalidations_and_sweeps() {
+  let cfg = CertStoreCfg::new()
+    .with_evict_policy(EvictPolicy::S3Fifo)
+    .with_max_cert_cnt(1024);
+  let mut state = State::new(&cfg);
+
+  for idx in 0..10_000_u64 {
+    let key: Key = Rc::from(format!("h{idx}.example").as_str());
+    let entry = dummy_entry(idx);
+    state.exact.insert(Rc::clone(&key), Rc::clone(&entry));
+    state.policy_insert(
+      SlotRef {
+        key: Rc::clone(&key),
+        place: Place::Exact,
+        epoch: idx + 1,
+      },
+      &entry,
+    );
+    if idx % 3 == 0 && idx >= 1 {
+      let stale = format!("h{}.example", idx - 1);
+      state.invalidate(&stale);
+    }
+    if idx % 500 == 0 {
+      let _ = state.sweep(SystemTime::UNIX_EPOCH);
+    }
+    assert!(state.entry_cnt() <= 1024);
+    assert_eq!(state.s3fifo.len(), state.entry_cnt());
+  }
 }

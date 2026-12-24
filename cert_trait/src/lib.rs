@@ -14,7 +14,7 @@ use core::{
   fmt::Display,
   future::{Future, ready},
 };
-use std::time::SystemTime;
+use std::{rc::Rc, time::SystemTime};
 
 /// Host names one bundle answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +34,8 @@ pub enum CertChain {
   Pem(Box<str>),
   /// One DER certificate per entry, leaf first.
   Der(Vec<Box<[u8]>>),
+  /// Shared single-core DER certificates, leaf first.
+  SharedDer(Vec<Rc<[u8]>>),
 }
 
 /// Encoded private key of the leaf certificate.
@@ -43,6 +45,8 @@ pub enum PrivateKey {
   Pem(Box<str>),
   /// DER bytes of one PKCS#1, PKCS#8 or SEC1 private key.
   Der(Box<[u8]>),
+  /// Shared single-core DER bytes of one PKCS#1, PKCS#8 or SEC1 private key.
+  SharedDer(Rc<[u8]>),
 }
 
 /// One certificate chain and its private key, as a loader returns them.
@@ -71,6 +75,16 @@ impl CertBundle {
     Self {
       chain: CertChain::Der(chain),
       key: PrivateKey::Der(key.into()),
+      scope: None,
+    }
+  }
+
+  /// Builds a bundle backed by shared single-core DER byte slices.
+  #[must_use]
+  pub fn shared_der(chain: Vec<Rc<[u8]>>, key: Rc<[u8]>) -> Self {
+    Self {
+      chain: CertChain::SharedDer(chain),
+      key: PrivateKey::SharedDer(key),
       scope: None,
     }
   }

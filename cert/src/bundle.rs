@@ -82,6 +82,10 @@ pub fn chain_der(chain: CertChain) -> Result<Vec<CertificateDer<'static>>, CertE
       .into_iter()
       .map(|der| CertificateDer::from(der.into_vec()))
       .collect(),
+    CertChain::SharedDer(der_li) => der_li
+      .into_iter()
+      .map(|der| CertificateDer::from(der.to_vec()))
+      .collect(),
   };
   if der_li.is_empty() {
     return Err(CertError::EmptyChain);
@@ -105,6 +109,9 @@ pub fn key_der(key: PrivateKey) -> Result<PrivateKeyDer<'static>, CertError> {
     }
     PrivateKey::Der(der) => {
       PrivateKeyDer::try_from(der.into_vec()).map_err(|_| CertError::InvalidKey)
+    }
+    PrivateKey::SharedDer(der) => {
+      PrivateKeyDer::try_from(der.to_vec()).map_err(|_| CertError::InvalidKey)
     }
   }
 }
