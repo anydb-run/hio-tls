@@ -15,7 +15,7 @@ use std::{
 };
 
 use graviola_quic::hashing::{Hash, HashOutput, Sha256};
-use hio_cert::{CertStore, CertStoreCfg, Clock, EvictPolicy};
+use hio_cert::{CertStore, CertStoreCfg, Clock, EvictPolicy, SharedCfg};
 use hio_cert_trait::{CertBundle, CertLoader, CertScope, ExpiredCert};
 use hio_exec::{Executor, join, sleep, timeout, yield_now};
 #[cfg(target_os = "linux")]
@@ -1213,4 +1213,52 @@ fn a_cancelled_slot_waiter_does_not_strand_the_queue() {
     2,
     "the unknown host still reaches the loader"
   );
+}
+
+#[test]
+fn hundred_rotations_keep_old_and_new_sessions_isolated() {
+  let clock = TestClock::new(BASE_SEC);
+  let loader = TestLoader::new();
+  let leaf_a = cert(LEAF_2027, None);
+  let leaf_b = cert(LEAF_2026, None);
+  loader.add("rotate.example.com", leaf_a.bundle.clone());
+  let store = store(&loader, &clock, CertStoreCfg::new());
+
+  let mut versions = Vec::with_capacity(101);
+  run(async {
+    let initial = store
+      .resolve_tcp(Some("rotate.example.com"))
+      .await
+      .expect("initial load");
+    versions.push(initial);
+
+    for round in 1..=100_usize {
+      let next_bundle = if round % 2 == 1 {
+        leaf_b.bundle.clone()
+      } else {
+        leaf_a.bundle.clone()
+      };
+      loader.add("rotate.example.com", next_bundle);
+      store.invalidate("rotate.example.com");
+      let rotated = store
+        .resolve_tcp(Some("rotate.example.com"))
+        .await
+        .expect("rotated load");
+      let cached = store
+        .resolve_tcp(Some("rotate.example.com"))
+        .await
+        .expect("cached load");
+      assert!(SharedCfg::ptr_eq(&rotated, &cached));
+      assert!(!SharedCfg::ptr_eq(versions.last().expect("prev"), &rotated));
+      versions.push(rotated);
+    }
+  });
+
+  // Every retained old session handle remains distinct from its successor and
+  // from the latest rotated version.
+  assert_eq!(versions.len(), 101);
+  assert_eq!(loader.load_cnt(), 101);
+  for pair in versions.windows(2) {
+    assert!(!SharedCfg::ptr_eq(&pair[0], &pair[1]));
+  }
 }
