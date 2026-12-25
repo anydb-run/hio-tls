@@ -19,8 +19,7 @@ use rustls::ServerConfig;
 
 use self::{evict::FlightGuard, state::State};
 use crate::{
-  CertStoreCfg, Clock, EvictPolicy, SharedCfg, SharedQuicServerConfig, bundle::prepare,
-  host::norm_host,
+  CertStoreCfg, Clock, SharedCfg, SharedQuicServerConfig, bundle::prepare, host::norm_host,
 };
 
 /// Host key of the cache, normalized to lower case; the empty key is the
@@ -51,17 +50,6 @@ struct CacheKey {
   key: Key,
 }
 
-/// Slot reference retained by the LRU touch index.
-#[derive(Clone)]
-struct SlotRef {
-  /// Map key.
-  key: Key,
-  /// Map the key belongs to.
-  place: Place,
-  /// Generation assigned when the entry was inserted.
-  epoch: u64,
-}
-
 /// Site a freshly loaded bundle occupies.
 enum Site {
   /// Catch-all entry for a host-less load or a default-scoped bundle.
@@ -86,8 +74,6 @@ struct Entry {
   loaded_host: Option<Box<str>>,
   /// Insertion generation.
   epoch: u64,
-  /// LRU touch sequence, or zero before the entry enters the index.
-  touch: Cell<u64>,
   /// Last time the entry served a request.
   last_use: Cell<SystemTime>,
 }

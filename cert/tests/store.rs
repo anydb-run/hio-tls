@@ -15,7 +15,7 @@ use std::{
 };
 
 use graviola_quic::hashing::{Hash, HashOutput, Sha256};
-use hio_cert::{CertStore, CertStoreCfg, Clock, EvictPolicy, SharedCfg};
+use hio_cert::{CertStore, CertStoreCfg, Clock, SharedCfg};
 use hio_cert_trait::{CertBundle, CertLoader, CertScope, ExpiredCert};
 use hio_exec::{Executor, join, sleep, timeout, yield_now};
 #[cfg(target_os = "linux")]
@@ -474,25 +474,23 @@ fn a_reentered_key_survives_the_single_slot_cache() {
 }
 
 #[test]
-fn max_cert_cnt_bounds_the_lru_cache() {
+fn max_cert_cnt_bounds_the_cache() {
   let clock = TestClock::new(BASE_SEC);
   let loader = TestLoader::new();
   loader.set_fallback(cert(LEAF_2027, None).bundle);
-  let cfg = CertStoreCfg::new()
-    .with_evict_policy(EvictPolicy::Lru)
-    .with_max_cert_cnt(4);
+  let cfg = CertStoreCfg::new().with_max_cert_cnt(4);
   let store = store(&loader, &clock, cfg);
 
   run(async {
     for idx in 0..10 {
-      let host = format!("lru{idx}.example.com");
+      let host = format!("c{idx}.example.com");
       assert!(store.resolve_tcp(Some(&host)).await.is_some());
     }
     assert_eq!(store.cert_cnt(), 4, "the bound holds after ten misses");
     let before = loader.load_cnt();
-    assert!(store.resolve_tcp(Some("lru9.example.com")).await.is_some());
+    assert!(store.resolve_tcp(Some("c9.example.com")).await.is_some());
     assert_eq!(loader.load_cnt(), before, "the newest entry is cached");
-    assert!(store.resolve_tcp(Some("lru0.example.com")).await.is_some());
+    assert!(store.resolve_tcp(Some("c0.example.com")).await.is_some());
     assert_eq!(
       loader.load_cnt(),
       before + 1,

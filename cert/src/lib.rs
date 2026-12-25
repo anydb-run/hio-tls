@@ -87,17 +87,6 @@ impl Clock for ExecClock {
   }
 }
 
-/// Eviction policy of the certificate map.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum EvictPolicy {
-  /// Small, main and ghost queues; new entries enter small, reused entries
-  /// move to main, and a pure scan leaves the main queue untouched.
-  #[default]
-  S3Fifo,
-  /// Least recently used entry goes first.
-  Lru,
-}
-
 /// Default bound on cached host entries.
 const MAX_CERT_CNT: usize = 100_000;
 /// Default bound on concurrent loads.
@@ -118,8 +107,6 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Policy and bounds of one [`CertStore`].
 #[derive(Clone, Debug)]
 pub struct CertStoreCfg {
-  /// Eviction policy.
-  evict: EvictPolicy,
   /// Bound on exact and wildcard entries.
   max_cert_cnt: usize,
   /// Idle lifetime after the last use, when set.
@@ -148,7 +135,6 @@ impl CertStoreCfg {
   /// Builds the default policy.
   pub fn new() -> Self {
     Self {
-      evict: EvictPolicy::S3Fifo,
       max_cert_cnt: MAX_CERT_CNT,
       idle_ttl: None,
       max_inflight_load: MAX_INFLIGHT_LOAD,
@@ -161,13 +147,6 @@ impl CertStoreCfg {
       alpn_tcp: Vec::new(),
       alpn_quic: Vec::new(),
     }
-  }
-
-  /// Selects the eviction policy.
-  #[must_use]
-  pub fn with_evict_policy(mut self, policy: EvictPolicy) -> Self {
-    self.evict = policy;
-    self
   }
 
   /// Bounds the exact and wildcard entries.

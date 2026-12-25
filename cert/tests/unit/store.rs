@@ -24,80 +24,38 @@ fn dummy_entry(epoch: u64, not_after: SystemTime) -> Rc<Entry> {
     sha256: [0; 32],
     loaded_host: None,
     epoch,
-    touch: Cell::new(0),
     last_use: Cell::new(SystemTime::UNIX_EPOCH),
   })
 }
 
 #[test]
-fn lru_hits_keep_the_index_in_sync() {
-  let cfg = CertStoreCfg::new()
-    .with_evict_policy(EvictPolicy::Lru)
-    .with_max_cert_cnt(4);
+fn s3fifo_hits_reinsert_and_remove_keep_index_in_sync() {
+  let cfg = CertStoreCfg::new().with_max_cert_cnt(3);
   let mut state = State::new(&cfg);
-  let key: Key = Rc::from("host.example");
-  let entry = dummy_entry(0, SystemTime::UNIX_EPOCH);
-  state.exact.insert(Rc::clone(&key), Rc::clone(&entry));
-  for _ in 0..10_000 {
-    state.touch(Rc::clone(&key), Place::Exact, &entry);
+  let dup_key: Key = Rc::from("dup.example");
+  for epoch in 1..=8u64 {
+    let entry = dummy_entry(epoch, SystemTime::UNIX_EPOCH);
+    state.exact.insert(Rc::clone(&dup_key), Rc::clone(&entry));
+    state.s3fifo_insert(Place::Exact, Rc::clone(&dup_key), epoch);
+    state.touch(Rc::clone(&dup_key), Place::Exact);
+    assert_eq!(state.s3fifo.len(), state.entry_cnt());
   }
   assert_eq!(
-    state.lru.len(),
     state.entry_cnt(),
-    "the LRU index holds exactly one item per live entry"
+    1,
+    "reinserts never pile up stale entries"
   );
-}
 
-#[test]
-fn lru_index_tracks_insert_evict_and_remove() {
-  let cfg = CertStoreCfg::new()
-    .with_evict_policy(EvictPolicy::Lru)
-    .with_max_cert_cnt(3);
-  let mut state = State::new(&cfg);
-  for idx in 0..32u64 {
+  for idx in 1..=32u64 {
     let key: Key = Rc::from(format!("h{idx}.example").as_str());
-    let entry = dummy_entry(idx, SystemTime::UNIX_EPOCH);
+    let entry = dummy_entry(idx + 10, SystemTime::UNIX_EPOCH);
     state.exact.insert(Rc::clone(&key), Rc::clone(&entry));
-    state.policy_insert(
-      SlotRef {
-        key: Rc::clone(&key),
-        place: Place::Exact,
-        epoch: idx,
-      },
-      &entry,
-    );
-    assert_eq!(state.lru.len(), state.entry_cnt());
-    assert!(state.entry_cnt() <= 3, "the capacity stays bounded");
+    state.s3fifo_insert(Place::Exact, key, idx + 10);
+    assert_eq!(state.s3fifo.len(), state.entry_cnt());
+    assert!(state.entry_cnt() <= 3, "capacity stays bounded");
   }
-  let key: Key = Rc::from("h31.example");
-  state.remove(Place::Exact, &key);
-  assert_eq!(state.lru.len(), state.entry_cnt());
-}
-
-#[test]
-fn lru_reinsert_drops_the_old_sequence() {
-  let cfg = CertStoreCfg::new()
-    .with_evict_policy(EvictPolicy::Lru)
-    .with_max_cert_cnt(4);
-  let mut state = State::new(&cfg);
-  let key: Key = Rc::from("dup.example");
-  for epoch in 0..8u64 {
-    let entry = dummy_entry(epoch, SystemTime::UNIX_EPOCH);
-    let old = state.exact.insert(Rc::clone(&key), Rc::clone(&entry));
-    if let Some(old) = old {
-      state.unlink_lru(&old);
-    }
-    state.policy_insert(
-      SlotRef {
-        key: Rc::clone(&key),
-        place: Place::Exact,
-        epoch,
-      },
-      &entry,
-    );
-    assert_eq!(state.lru.len(), state.entry_cnt());
-  }
-  assert_eq!(state.lru.len(), 1, "reinserts never pile up dead sequences");
+  state.remove(Place::Exact, "h32.example");
+  assert_eq!(state.s3fifo.len(), state.entry_cnt());
 }
 
 #[test]
@@ -130,27 +88,18 @@ fn the_negative_queue_stays_bounded_without_a_sweep() {
 
 #[test]
 fn s3fifo_stays_in_sync_across_ten_thousand_evictions_invalidations_and_sweeps() {
-  let cfg = CertStoreCfg::new()
-    .with_evict_policy(EvictPolicy::S3Fifo)
-    .with_max_cert_cnt(1024);
+  let cfg = CertStoreCfg::new().with_max_cert_cnt(1024);
   let mut state = State::new(&cfg);
   let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
   let live_not_after = now + Duration::from_secs(7 * 86_400);
 
   // Phase 1: fill all 1024 slots with non-expiring entries, then force >8,000 genuine
-  // S3-FIFO capacity evictions with matching non-zero epochs on Entry and SlotRef.
+  // S3-FIFO capacity evictions with matching non-zero epochs on Entry and EvictGuard.
   for epoch in 1..=9_500_u64 {
     let key: Key = Rc::from(format!("h{epoch}.example").as_str());
     let entry = dummy_entry(epoch, live_not_after);
     state.exact.insert(Rc::clone(&key), Rc::clone(&entry));
-    state.policy_insert(
-      SlotRef {
-        key: Rc::clone(&key),
-        place: Place::Exact,
-        epoch,
-      },
-      &entry,
-    );
+    state.s3fifo_insert(Place::Exact, key, epoch);
     if epoch >= 1024 {
       assert_eq!(state.entry_cnt(), 1024);
     }
@@ -170,14 +119,7 @@ fn s3fifo_stays_in_sync_across_ten_thousand_evictions_invalidations_and_sweeps()
     };
     let entry = dummy_entry(epoch, not_after);
     state.exact.insert(Rc::clone(&key), Rc::clone(&entry));
-    state.policy_insert(
-      SlotRef {
-        key: Rc::clone(&key),
-        place: Place::Exact,
-        epoch,
-      },
-      &entry,
-    );
+    state.s3fifo_insert(Place::Exact, key, epoch);
     if epoch % 5 == 0 {
       let stale = format!("h{}.example", epoch - 1);
       state.invalidate(&stale);

@@ -6,10 +6,7 @@ use std::{rc::Rc, time::SystemTime};
 use hio_cert_trait::{CertLoader, CertScope};
 use ihash::HashMap;
 
-use super::{
-  Block, CacheKey, Entry, EvictPolicy, EvictedLog, Expired, Inner, Key, Place, Site, SlotRef,
-  state::State,
-};
+use super::{Block, CacheKey, Entry, EvictedLog, Expired, Inner, Key, Place, Site, state::State};
 use crate::{Clock, host::wildcard_suffix};
 
 /// Records any live S3-FIFO eviction when `S3Fifo` drops a slot on capacity trim.
@@ -44,36 +41,19 @@ impl Drop for EvictGuard {
 }
 
 impl State {
-  /// Adds one slot to the configured eviction policy.
-  pub(super) fn policy_insert(&mut self, slot: SlotRef, entry: &Rc<Entry>) {
-    match self.policy {
-      EvictPolicy::S3Fifo => {
-        if self.max_cert_cnt == 0 {
-          return;
-        }
-        let guard = EvictGuard {
-          place: slot.place,
-          key: Rc::clone(&slot.key),
-          epoch: slot.epoch,
-          evicted: Rc::clone(&self.evicted),
-        };
-        let _ = self.s3fifo.insert(
-          CacheKey {
-            place: slot.place,
-            key: slot.key,
-          },
-          guard,
-          1,
-        );
-        self.drain_s3fifo_evicted();
-      }
-      EvictPolicy::Lru => {
-        let seq = self.next_seq();
-        entry.touch.set(seq);
-        self.lru.insert(seq, slot);
-        self.trim_lru();
-      }
+  /// Inserts or updates a slot inside S3-FIFO and drains capacity evictions.
+  pub(super) fn s3fifo_insert(&mut self, place: Place, key: Key, epoch: u64) {
+    if self.max_cert_cnt == 0 {
+      return;
     }
+    let guard = EvictGuard {
+      place,
+      key: Rc::clone(&key),
+      epoch,
+      evicted: Rc::clone(&self.evicted),
+    };
+    let _ = self.s3fifo.insert(CacheKey { place, key }, guard, 1);
+    self.drain_s3fifo_evicted();
   }
 
   /// Removes any map entries evicted during the last `S3Fifo::insert`.
@@ -87,48 +67,6 @@ impl State {
       if map.get(&*key).is_some_and(|entry| entry.epoch == epoch) {
         map.remove(&*key);
       }
-    }
-  }
-
-  /// Evicts the least recently touched entries until the bound holds.
-  fn trim_lru(&mut self) {
-    while self.entry_cnt() > self.max_cert_cnt {
-      let Some((seq, slot)) = self.lru.pop_first() else {
-        break;
-      };
-      if self
-        .slot_entry(&slot)
-        .is_some_and(|entry| entry.touch.get() == seq)
-      {
-        self.evict_slot(&slot);
-      }
-    }
-  }
-
-  /// Reads the entry a slot still names, rejecting stale queue items.
-  fn slot_entry(&self, slot: &SlotRef) -> Option<Rc<Entry>> {
-    let map = match slot.place {
-      Place::Exact => &self.exact,
-      Place::Wild => &self.wild,
-    };
-    let entry = map.get(&*slot.key)?;
-    (entry.epoch == slot.epoch).then(|| Rc::clone(entry))
-  }
-
-  /// Removes the entry a slot still names.
-  fn evict_slot(&mut self, slot: &SlotRef) {
-    let map = match slot.place {
-      Place::Exact => &mut self.exact,
-      Place::Wild => &mut self.wild,
-    };
-    if !map
-      .get(&*slot.key)
-      .is_some_and(|entry| entry.epoch == slot.epoch)
-    {
-      return;
-    }
-    if let Some(entry) = map.remove(&*slot.key) {
-      self.unlink_lru(&entry);
     }
   }
 

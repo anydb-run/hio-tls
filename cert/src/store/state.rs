@@ -2,7 +2,7 @@
 
 use core::cell::{Cell, RefCell};
 use std::{
-  collections::{BTreeMap, VecDeque},
+  collections::VecDeque,
   rc::Rc,
   time::{Duration, SystemTime},
 };
@@ -12,16 +12,14 @@ use ihash::{HashMap, HashMapExt};
 use s3fifo::S3Fifo;
 
 use super::{
-  Block, CacheKey, Entry, EvictPolicy, EvictedLog, Key, Load, Lookup, NEG_QUEUE_FACTOR,
-  NEG_QUEUE_SLACK, NegEntry, Place, Site, SlotRef,
+  Block, CacheKey, Entry, EvictedLog, Key, Load, Lookup, NEG_QUEUE_FACTOR, NEG_QUEUE_SLACK,
+  NegEntry, Place, Site,
   evict::{EvictGuard, expired_of, site_of},
 };
 use crate::{CertStoreCfg, bundle::Prepared, host::wildcard_suffix};
 
 /// Cache state of one core.
 pub(super) struct State {
-  /// Eviction policy.
-  pub(super) policy: EvictPolicy,
   /// Bound on exact and wildcard entries.
   pub(super) max_cert_cnt: usize,
   /// Bound on negative answers.
@@ -42,8 +40,6 @@ pub(super) struct State {
   pub(super) s3fifo: S3Fifo<CacheKey, EvictGuard>,
   /// Keys evicted from `s3fifo` awaiting removal from `exact`/`wild`.
   pub(super) evicted: EvictedLog,
-  /// LRU index keyed by touch sequence, one item per live entry.
-  pub(super) lru: BTreeMap<u64, SlotRef>,
   /// Negative answers.
   pub(super) neg: HashMap<Key, NegEntry>,
   /// Negative answers in insertion order with their generation.
@@ -52,19 +48,12 @@ pub(super) struct State {
   pub(super) inflight: HashMap<Key, Rc<Load>>,
   /// Generation counter.
   pub(super) next_epoch: u64,
-  /// Touch sequence handed out by the LRU policy.
-  pub(super) next_touch: u64,
 }
 
 impl State {
   /// Builds an empty cache from `cfg`.
   pub(super) fn new(cfg: &CertStoreCfg) -> Self {
-    let s3_cap = match cfg.evict {
-      EvictPolicy::S3Fifo => cfg.max_cert_cnt.max(1),
-      EvictPolicy::Lru => 1,
-    };
     Self {
-      policy: cfg.evict,
       max_cert_cnt: cfg.max_cert_cnt,
       max_neg_cnt: cfg.max_neg_cnt,
       max_neg_queue: cfg
@@ -76,14 +65,12 @@ impl State {
       exact: HashMap::new(),
       wild: HashMap::new(),
       default: None,
-      s3fifo: S3Fifo::new(s3_cap),
+      s3fifo: S3Fifo::new(cfg.max_cert_cnt.max(1)),
       evicted: Rc::new(RefCell::new(Vec::new())),
-      lru: BTreeMap::new(),
       neg: HashMap::new(),
       neg_queue: VecDeque::new(),
       inflight: HashMap::new(),
       next_epoch: 0,
-      next_touch: 0,
     }
   }
 
@@ -118,7 +105,7 @@ impl State {
       return Lookup::Expired(expired_of(&entry));
     }
     entry.last_use.set(now);
-    self.touch(key, place, &entry);
+    self.touch(key, place);
     Lookup::Hit(entry)
   }
 
@@ -132,25 +119,9 @@ impl State {
     Lookup::Hit(entry)
   }
 
-  /// Counts one reuse on the entry's eviction bookkeeping.
-  pub(super) fn touch(&mut self, key: Key, place: Place, entry: &Rc<Entry>) {
-    match self.policy {
-      EvictPolicy::S3Fifo => {
-        let _ = self.s3fifo.get(&CacheKey { place, key });
-      }
-      EvictPolicy::Lru => {
-        let seq = self.next_seq();
-        self.lru.remove(&entry.touch.replace(seq));
-        self.lru.insert(
-          seq,
-          SlotRef {
-            key,
-            place,
-            epoch: entry.epoch,
-          },
-        );
-      }
-    }
+  /// Counts one reuse on the entry's S3-FIFO bookkeeping.
+  pub(super) fn touch(&mut self, key: Key, place: Place) {
+    let _ = self.s3fifo.get(&CacheKey { place, key });
   }
 
   /// Removes one entry from the map it lives in.
@@ -159,33 +130,13 @@ impl State {
       Place::Exact => self.exact.remove_entry(key)?,
       Place::Wild => self.wild.remove_entry(key)?,
     };
-    match self.policy {
-      EvictPolicy::S3Fifo => {
-        if let Some(mut guard) = self.s3fifo.remove(&CacheKey {
-          place,
-          key: owned_key,
-        }) {
-          guard.disarm();
-        }
-      }
-      EvictPolicy::Lru => self.unlink_lru(&entry),
+    if let Some(mut guard) = self.s3fifo.remove(&CacheKey {
+      place,
+      key: owned_key,
+    }) {
+      guard.disarm();
     }
     Some(entry)
-  }
-
-  /// Hands out the next LRU touch sequence.
-  #[inline]
-  pub(super) fn next_seq(&mut self) -> u64 {
-    self.next_touch = self.next_touch.wrapping_add(1);
-    self.next_touch
-  }
-
-  /// Drops the LRU index item of an entry that is leaving the cache.
-  #[inline]
-  pub(super) fn unlink_lru(&mut self, entry: &Entry) {
-    if self.policy == EvictPolicy::Lru {
-      self.lru.remove(&entry.touch.get());
-    }
   }
 
   /// Whether a fresh negative answer covers `key`.
@@ -257,7 +208,6 @@ impl State {
       sha256: prepared.sha256,
       loaded_host: loaded_host.map(Box::from),
       epoch,
-      touch: Cell::new(0),
       last_use: Cell::new(now),
     });
     let blocked = match site {
@@ -273,32 +223,12 @@ impl State {
     match site {
       Site::Default => self.default = Some(Rc::clone(&entry)),
       Site::Exact(key) => {
-        let old = self.exact.insert(Rc::clone(&key), Rc::clone(&entry));
-        if let Some(old) = old {
-          self.unlink_lru(&old);
-        }
-        self.policy_insert(
-          SlotRef {
-            key,
-            place: Place::Exact,
-            epoch,
-          },
-          &entry,
-        );
+        self.exact.insert(Rc::clone(&key), Rc::clone(&entry));
+        self.s3fifo_insert(Place::Exact, key, epoch);
       }
       Site::Wild(key) => {
-        let old = self.wild.insert(Rc::clone(&key), Rc::clone(&entry));
-        if let Some(old) = old {
-          self.unlink_lru(&old);
-        }
-        self.policy_insert(
-          SlotRef {
-            key,
-            place: Place::Wild,
-            epoch,
-          },
-          &entry,
-        );
+        self.wild.insert(Rc::clone(&key), Rc::clone(&entry));
+        self.s3fifo_insert(Place::Wild, key, epoch);
       }
     }
     entry
