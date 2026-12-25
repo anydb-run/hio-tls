@@ -204,7 +204,3 @@ fn dec4(bytes: &[u8]) -> Option<i32> {
 fn digit(byte: u8) -> Option<u8> {
   byte.is_ascii_digit().then(|| byte - b'0')
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/der.rs"]
-mod test;

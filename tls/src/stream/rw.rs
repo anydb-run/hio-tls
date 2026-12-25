@@ -5,7 +5,7 @@
 //! lets rustls copy into them directly. Both retry through the same machine
 //! driver until a record reaches the wire or input is needed.
 
-use core::mem::MaybeUninit;
+use core::mem::{ManuallyDrop, MaybeUninit};
 
 use hio_trait::{
   BufResult, ErrorKind, IoBuf, IoBufMut, IoError, IoSliceMutRaw, IoSliceRaw, IoVecBuf, IoVecBufMut,
@@ -308,7 +308,7 @@ pub(super) async fn read_vec_via<D: Session, B: IoVecBufMut>(
   let (raw, table) = split_entry(&mut stack, &mut heap, len, IoSliceMutRaw::EMPTY, |dst| {
     buf.into_raw_mut_vec(dst)
   });
-  let mut restore = RawRestore::new(raw, |raw: B::Raw| {
+  let restore = RawRestore::new(raw, |raw: B::Raw| {
     // SAFETY: `raw` comes from one un-restored `into_raw_mut_vec` on `B`.
     drop(unsafe { B::from_raw(raw) });
   });
@@ -327,7 +327,7 @@ pub(super) async fn read_vec_via<D: Session, B: IoVecBufMut>(
         // The transfer returned at the `kernel()` check above, and the machine
         // cannot take over record protection mid-transfer.
         #[cfg(all(target_os = "linux", feature = "ktls"))]
-        ReadOut::Kernel => unreachable!("kernel offload is handled before the transfer"),
+        ReadOut::Kernel => break Err(TlsError::UnexpectedState.into()),
         ReadOut::NeedInput => {}
         ReadOut::PeerClosed | ReadOut::Closed => break Ok(0),
         ReadOut::Failed(err) => break Err(err.into()),
@@ -341,7 +341,7 @@ pub(super) async fn read_vec_via<D: Session, B: IoVecBufMut>(
   };
   // SAFETY: the guard holds the one owner token produced by `into_raw_mut_vec`
   // on this buffer and it was not restored yet.
-  let mut buf = unsafe { B::from_raw(restore.raw.take().expect("owner token is present")) };
+  let mut buf = unsafe { B::from_raw(restore.into_raw()) };
   match res {
     Ok(cnt) => {
       // SAFETY: exactly `cnt` bytes were written into the entries, which never
@@ -361,8 +361,8 @@ pub(super) async fn read_vec_via<D: Session, B: IoVecBufMut>(
 /// every element buffer. The guard rebuilds the container through `restore` and
 /// drops it unless the token was handed back first.
 struct RawRestore<Raw> {
-  /// Owner token, `None` once handed back to the caller.
-  raw: Option<Raw>,
+  /// Owner token taken once on normal completion or restored on drop.
+  raw: ManuallyDrop<Raw>,
   /// Rebuilds and drops the owner from its token.
   restore: fn(Raw),
 }
@@ -372,17 +372,27 @@ impl<Raw> RawRestore<Raw> {
   #[inline]
   fn new(raw: Raw, restore: fn(Raw)) -> Self {
     Self {
-      raw: Some(raw),
+      raw: ManuallyDrop::new(raw),
       restore,
     }
+  }
+
+  /// Releases the guard and returns the owned token without running `restore`.
+  #[inline]
+  fn into_raw(self) -> Raw {
+    let mut this = ManuallyDrop::new(self);
+    // SAFETY: `ManuallyDrop` suppresses `Drop`, so `this.raw` is moved once
+    // and never accessed again.
+    unsafe { ManuallyDrop::take(&mut this.raw) }
   }
 }
 
 impl<Raw> Drop for RawRestore<Raw> {
   fn drop(&mut self) {
-    if let Some(raw) = self.raw.take() {
-      (self.restore)(raw);
-    }
+    // SAFETY: `drop` only runs when `into_raw` was not called, so `self.raw`
+    // is still live and never taken again.
+    let raw = unsafe { ManuallyDrop::take(&mut self.raw) };
+    (self.restore)(raw);
   }
 }
 
@@ -413,7 +423,7 @@ pub(super) async fn write_vec_via<D: Session, B: IoVecBuf>(
   let (raw, table) = split_entry(&mut stack, &mut heap, len, IoSliceRaw::EMPTY, |dst| {
     buf.into_raw_vec(dst)
   });
-  let mut restore = RawRestore::new(raw, |raw: B::Raw| {
+  let restore = RawRestore::new(raw, |raw: B::Raw| {
     // SAFETY: `raw` comes from one un-restored `into_raw_vec` on `B`.
     drop(unsafe { B::from_raw(raw) });
   });
@@ -427,7 +437,7 @@ pub(super) async fn write_vec_via<D: Session, B: IoVecBuf>(
       // The transfer returned at the `kernel()` check above, and the machine
       // cannot take over record protection mid-transfer.
       #[cfg(all(target_os = "linux", feature = "ktls"))]
-      WriteOut::Kernel => unreachable!("kernel offload is handled before the transfer"),
+      WriteOut::Kernel => break Err(TlsError::UnexpectedState.into()),
     }
     match session.fill().await {
       Ok(0) => break Err(TlsError::UnexpectedEof.into()),
@@ -437,6 +447,6 @@ pub(super) async fn write_vec_via<D: Session, B: IoVecBuf>(
   };
   // SAFETY: the guard holds the one owner token produced by `into_raw_vec` on
   // this buffer and it was not restored yet.
-  let buf = unsafe { B::from_raw(restore.raw.take().expect("owner token is present")) };
+  let buf = unsafe { B::from_raw(restore.into_raw()) };
   (res, buf)
 }

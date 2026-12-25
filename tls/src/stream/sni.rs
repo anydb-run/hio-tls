@@ -263,7 +263,3 @@ fn take_u16_slice<'a>(cursor: &mut &'a [u8]) -> Option<&'a [u8]> {
   *cursor = rest;
   Some(item)
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/sni.rs"]
-mod test;

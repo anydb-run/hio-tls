@@ -249,8 +249,9 @@ impl<R: AsyncReadRentVec, W: AsyncWriteRentVec> Session for SplitIo<'_, R, W> {
     let mut abort = AbortGuard::new(self.shared);
     let (res, view) = fill_guarded(&mut abort, &mut *hold, view).await;
     drop(abort);
+    let out = self.with_core(|core| core.apply_fill(FillFrame { view, pos, prev }, res));
     drop(hold);
-    self.with_core(|core| core.apply_fill(FillFrame { view, pos, prev }, res))
+    out
   }
 
   async fn write_cipher(&mut self, buf: PooledBuf) -> (IoResult<()>, PooledBuf) {

@@ -1260,3 +1260,55 @@ fn hundred_rotations_keep_old_and_new_sessions_isolated() {
     assert!(!SharedCfg::ptr_eq(&pair[0], &pair[1]));
   }
 }
+
+#[test]
+fn an_unrepresentable_negative_ttl_is_not_cached() {
+  let clock = TestClock::new(BASE_SEC);
+  let loader = TestLoader::new();
+  let cfg = CertStoreCfg::new()
+    .with_max_neg_cnt(2)
+    .with_neg_ttl(Duration::MAX);
+  let store = store(&loader, &clock, cfg);
+
+  run(async {
+    assert!(store.resolve_tcp(Some("h.example")).await.is_none());
+    assert_eq!(store.neg_cnt(), 0, "the deadline is not representable");
+    assert!(store.resolve_tcp(Some("h.example")).await.is_none());
+    assert_eq!(loader.load_cnt(), 2);
+  });
+}
+
+#[test]
+fn high_churn_evictions_invalidations_and_sweeps_stay_bounded() {
+  let clock = TestClock::new(BASE_SEC);
+  let loader = TestLoader::new();
+  let live = cert(LEAF_2027, None);
+  let expired = cert(LEAF_2026, None);
+  let cfg = CertStoreCfg::new()
+    .with_max_cert_cnt(64)
+    .with_evict_lead(Duration::from_secs(60));
+  let store = store(&loader, &clock, cfg);
+
+  run(async {
+    for round in 1..=512_usize {
+      let host = format!("h{round}.example");
+      let bundle = if round % 32 == 0 {
+        expired.bundle.clone()
+      } else {
+        live.bundle.clone()
+      };
+      loader.add(&host, bundle);
+      assert!(store.resolve_tcp(Some(&host)).await.is_some());
+      assert!(store.cert_cnt() <= 64);
+      if round % 5 == 0 {
+        let stale = format!("h{}.example", round - 1);
+        store.invalidate(&stale);
+      }
+      if round % 64 == 0 {
+        store.sweep().await;
+      }
+    }
+    assert!(store.cert_cnt() <= 64);
+    assert!(store.resolve_tcp(Some("h511.example")).await.is_some());
+  });
+}

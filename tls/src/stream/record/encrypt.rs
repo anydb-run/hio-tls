@@ -28,7 +28,7 @@ pub(super) fn encrypt<Data>(
       break;
     }
   }
-  Ok(batch.finish())
+  batch.finish()
 }
 
 /// One pooled block being filled with sealed records.
@@ -67,10 +67,9 @@ impl<'a> Batch<'a> {
   /// sealed a size request may instead replace the block with one of the size
   /// rustls asked for, because the send sequence has not advanced yet.
   fn seal<Data>(&mut self, traffic: &mut WriteTraffic<'_, Data>, chunk: &[u8]) -> Result<bool> {
-    let block = self
-      .block
-      .as_mut()
-      .expect("a batch keeps its block until finish");
+    let Some(block) = self.block.as_mut() else {
+      return Err(TlsError::UnexpectedState);
+    };
     if self.cipher == block.cap() {
       return Ok(false);
     }
@@ -98,15 +97,15 @@ impl<'a> Batch<'a> {
   }
 
   /// Ends the batch at its sealed prefix.
-  fn finish(self) -> Step {
+  fn finish(self) -> Result<Step> {
     if self.plain == 0 {
-      return Step::Open;
+      return Ok(Step::Open);
     }
-    let mut block = self
-      .block
-      .expect("a batch with sealed records keeps its block");
+    let Some(mut block) = self.block else {
+      return Err(TlsError::UnexpectedState);
+    };
     block.truncate(self.cipher);
-    Step::Record(block, self.plain)
+    Ok(Step::Record(block, self.plain))
   }
 }
 
@@ -157,18 +156,18 @@ pub(super) fn encrypt_vec<Data>(
         continue;
       }
       // Small entries accumulate until one whole record is ready.
-      if stage.is_none() {
-        stage = Some(
+      let rent = match stage.as_mut() {
+        Some(rent) => rent,
+        None => stage.insert(
           pool
             .alloc_for(RECORD_PLAIN_MAX)
             .ok_or(TlsError::RecordOverflow)?,
-        );
-      }
+        ),
+      };
       let take = (RECORD_PLAIN_MAX - stage_len).min(rest.len()).min(left);
       // SAFETY: the stage block has `stage_len + take <= RECORD_PLAIN_MAX`
       // writable bytes and `rest` does not overlap it.
       unsafe {
-        let rent = stage.as_mut().expect("the stage block was just rented");
         copy_nonoverlapping(rest.as_ptr(), rent.as_mut_ptr().add(stage_len), take);
       }
       stage_len += take;
@@ -177,16 +176,8 @@ pub(super) fn encrypt_vec<Data>(
       if stage_len < RECORD_PLAIN_MAX {
         continue;
       }
-      // SAFETY: exactly the first `stage_len` bytes were initialized above.
-      let pending = unsafe {
-        from_raw_parts(
-          stage
-            .as_ref()
-            .expect("a filled stage keeps its block")
-            .as_ptr(),
-          stage_len,
-        )
-      };
+      // SAFETY: exactly the first `stage_len` bytes of `rent` were initialized above.
+      let pending = unsafe { from_raw_parts(rent.as_ptr(), stage_len) };
       if !batch.seal(traffic, pending)? {
         stage_len = 0;
         break 'entry;
@@ -194,20 +185,14 @@ pub(super) fn encrypt_vec<Data>(
       stage_len = 0;
     }
   }
-  if stage_len > 0 {
-    // SAFETY: exactly the first `stage_len` bytes were initialized above.
-    let pending = unsafe {
-      from_raw_parts(
-        stage
-          .as_ref()
-          .expect("a filled stage keeps its block")
-          .as_ptr(),
-        stage_len,
-      )
-    };
+  if stage_len > 0
+    && let Some(rent) = stage.as_ref()
+  {
+    // SAFETY: exactly the first `stage_len` bytes of `rent` were initialized above.
+    let pending = unsafe { from_raw_parts(rent.as_ptr(), stage_len) };
     let _ = batch.seal(traffic, pending)?;
   }
-  Ok(batch.finish())
+  batch.finish()
 }
 
 /// Re-seals `src` in a fresh block of the size rustls asked for.

@@ -12,8 +12,8 @@ use std::{
 
 use hio_buf::BufPool;
 use hio_cert::{
-  CertError, Clock, ExecClock,
-  bundle::{build_ktls_server_cfg, build_server_config, server_config_builder},
+  CertError, CertStoreCfg, Clock, ExecClock,
+  bundle::{build_ktls_server_cfg, build_server_config, prepare, server_config_builder},
   client::{
     ClientVerifyMode, NoVerify, VerifyChain, client_config_builder, load_system_root_store,
     tls_connector, webpki_root_store,
@@ -150,4 +150,42 @@ fn root_store_loading_and_verifier_enforce_policy() {
 
   let webpki = webpki_root_store();
   assert!(!webpki.is_empty());
+}
+
+#[test]
+fn prepare_reads_utc_and_generalized_time_expiry() {
+  let cfg = CertStoreCfg::new();
+  let utc = CertBundle::der(
+    vec![
+      hio_fixture::EXPIRING_2027_CERT_DER
+        .to_vec()
+        .into_boxed_slice(),
+    ],
+    hio_fixture::KEY_DER.to_vec().into_boxed_slice(),
+  );
+  let prepared_utc = prepare(utc, &cfg).expect("UTCTime certificate prepares");
+  assert_eq!(
+    prepared_utc.not_after,
+    UNIX_EPOCH + Duration::from_secs(hio_fixture::EXPIRING_2027_SECS)
+  );
+
+  let gen_time = CertBundle::der(
+    vec![
+      hio_fixture::EXPIRING_2050_CERT_DER
+        .to_vec()
+        .into_boxed_slice(),
+    ],
+    hio_fixture::KEY_DER.to_vec().into_boxed_slice(),
+  );
+  let prepared_gen = prepare(gen_time, &cfg).expect("GeneralizedTime certificate prepares");
+  assert_eq!(
+    prepared_gen.not_after,
+    UNIX_EPOCH + Duration::from_secs(hio_fixture::EXPIRING_2050_SECS)
+  );
+
+  let invalid = CertBundle::der(
+    vec![vec![0x30, 0x03, 0x30, 0x01, 0x00].into_boxed_slice()],
+    hio_fixture::KEY_DER.to_vec().into_boxed_slice(),
+  );
+  assert!(prepare(invalid, &cfg).is_err());
 }

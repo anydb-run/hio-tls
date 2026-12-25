@@ -7,7 +7,7 @@ use core::{
   cell::{Cell, RefCell},
   time::Duration,
 };
-use std::{rc::Rc, sync::Arc, time::SystemTime};
+use std::{rc::Rc, time::SystemTime};
 
 use hio_cert_trait::{CertBundle, CertLoader, ExpiredCert};
 use hio_exec::{Either, JoinHandle, select, sleep, spawn_local, timeout};
@@ -152,13 +152,9 @@ enum Flight {
 }
 
 /// Clones one shared rustls configuration.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
 #[inline]
 fn share<T>(cfg: &SharedCfg<T>) -> SharedCfg<T> {
-  Arc::clone(cfg)
+  SharedCfg::clone(cfg)
 }
 
 /// Shared state of one store.
@@ -472,7 +468,3 @@ impl Drop for SweepHandle {
     self.stop.notify_one();
   }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/store.rs"]
-mod test;

@@ -355,8 +355,7 @@ impl TlsCore {
       return Ok(None);
     };
     let cap = buf.cap();
-    let view = Slice::new_mut(buf, prev, cap)
-      .expect("take_window hands out a span that starts at the live end and ends at the capacity");
+    let view = Slice::new_mut(buf, prev, cap).map_err(|_| TlsError::UnexpectedState)?;
     Ok(Some(FillFrame { view, pos, prev }))
   }
 
@@ -396,10 +395,6 @@ pub(super) type RxWindow = (PooledBuf, usize, usize);
 /// `next` must be strictly larger than the live span. The returned block holds
 /// the span at offset zero, which is where a widened window restarts.
 fn widen(buf: PooledBuf, pos: usize, len: usize, mut next: PooledBuf) -> PooledBuf {
-  debug_assert!(
-    pos <= len && len <= buf.cap() && next.cap() > len - pos,
-    "the widened block must hold the live span"
-  );
   let live = &buf.as_slice()[pos..len];
   let head = next.as_mut_ptr();
   // SAFETY: the live span stays inside `buf` and `next` reserves that many
@@ -559,9 +554,7 @@ impl UserTlsState {
       Ok(step) => step,
       Err(err) => return Self::fail(rx_buf, rx_pos, rx_len, rustls_plain, err),
     };
-    let end = *rx_pos + discard;
-    debug_assert!(end <= *rx_len);
-    *rx_pos = end;
+    *rx_pos = (*rx_pos + discard).min(*rx_len);
     if *rx_pos >= *rx_len {
       Self::clear_window(rx_buf, rx_pos, rx_len);
     }

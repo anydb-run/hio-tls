@@ -1,7 +1,7 @@
 //! Client and server sides of the TLS layer.
 
 use core::{future::Future, pin::Pin, ptr::copy_nonoverlapping};
-use std::{rc::Rc, sync::Arc};
+use std::rc::Rc;
 
 use hio_buf::{BufPool, PooledBuf, SizeClass, Slice};
 use rustls::{
@@ -83,11 +83,7 @@ impl Clone for TlsConnector {
 }
 
 /// Future returned by [`SniResolve::resolve`].
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
-pub type SniFuture<'a> = Pin<Box<dyn Future<Output = Option<Arc<ServerConfig>>> + 'a>>;
+pub type SniFuture<'a> = Pin<Box<dyn Future<Output = Option<SharedCfg<ServerConfig>>> + 'a>>;
 
 /// Resolves the server configuration from the client SNI of one handshake.
 ///

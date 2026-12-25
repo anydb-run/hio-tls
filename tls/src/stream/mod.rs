@@ -52,8 +52,6 @@ mod split;
 mod state;
 
 pub use connector::{SniFuture, SniResolve, TlsAcceptor, TlsConnector};
-#[cfg(test)]
-use drive::{Session, SplitIo};
 use drive::{SplitShared, Whole};
 use handshake::{flush_via, handshake_via, shutdown_via};
 pub use idle::TlsState;
@@ -63,8 +61,6 @@ pub use split::{TlsReadHalf, TlsSplit, TlsWriteHalf};
 
 /// Owned read and write halves returned by [`TlsStream::into_split_with`].
 pub type TlsSplitPair<R, W> = (TlsReadHalf<R, W>, TlsWriteHalf<R, W>);
-#[cfg(test)]
-use state::{PlainBuf, Step, TlsMode, Want};
 use state::{TlsCore, UserTlsState};
 
 /// Shared rustls configuration; rustls itself requires the `Arc`.
@@ -519,8 +515,9 @@ impl ThinAlpn {
   /// Allocates and copies `proto` (clamped to `u16::MAX` bytes).
   fn new(proto: &[u8]) -> Self {
     let len = proto.len().min(u16::MAX as usize);
-    let layout =
-      Layout::array::<u8>(HEAP_LEN_BYTES + len).expect("ALPN length fits in allocation layout");
+    let Ok(layout) = Layout::array::<u8>(HEAP_LEN_BYTES + len) else {
+      alloc::handle_alloc_error(Layout::new::<[u8; HEAP_LEN_BYTES]>());
+    };
     // SAFETY: `HEAP_LEN_BYTES + len` is at least 2, so `layout.size() > 0`.
     let raw = unsafe { alloc::alloc(layout) };
     let ptr = NonNull::new(raw).unwrap_or_else(|| alloc::handle_alloc_error(layout));
@@ -565,12 +562,12 @@ impl Clone for ThinAlpn {
 impl Drop for ThinAlpn {
   fn drop(&mut self) {
     let len = self.len();
-    let layout = Layout::array::<u8>(HEAP_LEN_BYTES + len)
-      .expect("stored ALPN length matches allocation layout");
-    // SAFETY: `self.ptr` was allocated with `alloc::alloc(layout)` and has
-    // not been freed yet.
-    unsafe {
-      alloc::dealloc(self.ptr.as_ptr(), layout);
+    if let Ok(layout) = Layout::array::<u8>(HEAP_LEN_BYTES + len) {
+      // SAFETY: `self.ptr` was allocated with `alloc::alloc(layout)` and has
+      // not been freed yet.
+      unsafe {
+        alloc::dealloc(self.ptr.as_ptr(), layout);
+      }
     }
   }
 }
@@ -634,7 +631,3 @@ impl Alpn {
     }
   }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/stream.rs"]
-mod test;

@@ -2,7 +2,7 @@
 //! certificate verifiers.
 
 use core::fmt::{Debug, Formatter, Result as FmtResult};
-use std::{env, fs, io, path::Path, rc::Rc, sync::Arc};
+use std::{env, fs, io, path::Path, rc::Rc};
 
 use hio_buf::BufPool;
 use hio_tls::TlsConnector;
@@ -22,7 +22,7 @@ use rustls::{
 use rustls_graviola_quic::default_provider;
 use webpki_roots::TLS_SERVER_ROOTS;
 
-use crate::error::CertError;
+use crate::{SharedCfg, error::CertError};
 
 /// Default TLS certificate bundles probed by the verifying modes when neither
 /// `SSL_CERT_FILE` nor `SSL_CERT_DIR` is set.
@@ -45,23 +45,17 @@ pub enum ClientVerifyMode {
 }
 
 /// Wraps a crypto provider in the shared handle required by rustls.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared CryptoProvider"
-)]
 #[inline]
-fn share_provider(provider: CryptoProvider) -> Arc<CryptoProvider> {
-  Arc::new(provider)
+fn share_provider(provider: CryptoProvider) -> SharedCfg<CryptoProvider> {
+  SharedCfg::new(provider)
 }
 
 /// Wraps a custom verifier in the shared trait object required by rustls.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls stores custom verifiers behind Arc"
-)]
 #[inline]
-fn share_verifier<V: ServerCertVerifier + 'static>(verifier: V) -> Arc<dyn ServerCertVerifier> {
-  Arc::new(verifier)
+fn share_verifier<V: ServerCertVerifier + 'static>(
+  verifier: V,
+) -> SharedCfg<dyn ServerCertVerifier> {
+  SharedCfg::new(verifier)
 }
 
 /// Starts a client configuration builder on the workspace TLS provider.
@@ -348,10 +342,9 @@ pub fn client_config(mode: ClientVerifyMode) -> Result<ClientConfig, CertError> 
 ///
 /// Returns [`CertError::TrustStore`] when a verifying mode finds no usable trust
 /// anchor, or [`CertError::Rustls`] when rustls rejects the configuration.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
 pub fn tls_connector(mode: ClientVerifyMode, pool: Rc<BufPool>) -> Result<TlsConnector, CertError> {
-  Ok(TlsConnector::new(Arc::new(client_config(mode)?), pool))
+  Ok(TlsConnector::new(
+    SharedCfg::new(client_config(mode)?),
+    pool,
+  ))
 }

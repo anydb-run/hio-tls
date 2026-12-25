@@ -65,13 +65,13 @@ impl<S: TlsIo> TlsStream<S> {
       self.core.ktls = KtlsState::Unsupported;
       return Ok(());
     }
+    let Some(TlsMode::User(user)) = self.core.state.take() else {
+      return Ok(());
+    };
     self.core.broken = true;
     // The machine is consumed from here on, so a later `?` leaves the stream
     // poisoned and must report the failed hand-off instead of userspace TLS.
     self.core.ktls = KtlsState::Failed;
-    let Some(TlsMode::User(user)) = self.core.state.take() else {
-      unreachable!("the user machine was checked above");
-    };
     let UserTlsState { conn, .. } = *user;
     // Everything that could keep the userspace machine alive is gone, so the
     // conversion must succeed; a failure leaves the stream poisoned instead of

@@ -1,6 +1,6 @@
 //! Turns one loaded bundle into reusable TCP and QUIC server configurations.
 
-use std::{sync::Arc, time::SystemTime};
+use std::time::SystemTime;
 
 use graviola_quic::hashing::{Hash, Sha256};
 use hio_cert_trait::{CertBundle, CertChain, PrivateKey};
@@ -39,10 +39,6 @@ pub struct Prepared {
 ///
 /// Returns [`CertError`] when the chain or key cannot be decoded or paired, or
 /// when rustls rejects the configuration.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
 pub fn prepare(bundle: CertBundle, cfg: &CertStoreCfg) -> Result<Prepared, CertError> {
   let CertBundle { chain, key, .. } = bundle;
   let chain = chain_der(chain)?;
@@ -52,8 +48,8 @@ pub fn prepare(bundle: CertBundle, cfg: &CertStoreCfg) -> Result<Prepared, CertE
   let not_after = parse_not_after(leaf.as_ref()).ok_or(CertError::InvalidValidity)?;
   let mut sha256 = [0_u8; 32];
   sha256.copy_from_slice(Sha256::hash(leaf.as_ref()).as_ref());
-  let certified = Arc::new(certified);
-  let provider = Arc::new(default_provider());
+  let certified = SharedCfg::new(certified);
+  let provider = SharedCfg::new(default_provider());
   let tcp = build_cfg_with(&certified, &provider, cfg.alpn_tcp.clone())?;
   let quic = build_cfg_with(&certified, &provider, cfg.alpn_quic.clone())?;
   Ok(Prepared {
@@ -117,12 +113,8 @@ pub fn key_der(key: PrivateKey) -> Result<PrivateKeyDer<'static>, CertError> {
 }
 
 /// Starts a server configuration builder using an explicit shared provider.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
 fn server_cfg_builder_with(
-  provider: Arc<CryptoProvider>,
+  provider: SharedCfg<CryptoProvider>,
 ) -> Result<ConfigBuilder<ServerConfig, WantsVerifier>, CertError> {
   Ok(ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?)
 }
@@ -133,12 +125,8 @@ fn server_cfg_builder_with(
 ///
 /// Returns [`CertError::Rustls`] when the provider cannot serve the safe
 /// default protocol versions.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
 pub fn server_config_builder() -> Result<ConfigBuilder<ServerConfig, WantsVerifier>, CertError> {
-  server_cfg_builder_with(Arc::new(default_provider()))
+  server_cfg_builder_with(SharedCfg::new(default_provider()))
 }
 
 /// Builds a server configuration from one certificate bundle and ALPN list.
@@ -165,10 +153,6 @@ pub fn build_server_config(
 /// # Errors
 ///
 /// Returns [`CertError`] when the bundle material or configuration is invalid.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
 pub fn build_ktls_server_cfg(
   bundle: CertBundle,
   alpn: Vec<Vec<u8>>,
@@ -178,25 +162,23 @@ pub fn build_ktls_server_cfg(
   // record the kernel cannot hand back to userspace once it owns the socket.
   cfg.enable_secret_extraction = true;
   cfg.send_tls13_tickets = 0;
-  Ok(Arc::new(cfg))
+  Ok(SharedCfg::new(cfg))
 }
 
 /// Builds one server configuration around the shared certified key using an
 /// explicit shared crypto provider.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
 fn build_cfg_with(
-  certified: &Arc<CertifiedKey>,
-  provider: &Arc<CryptoProvider>,
+  certified: &SharedCfg<CertifiedKey>,
+  provider: &SharedCfg<CryptoProvider>,
   alpn: Vec<Vec<u8>>,
 ) -> Result<SharedCfg<ServerConfig>, CertError> {
-  let mut cfg = server_cfg_builder_with(Arc::clone(provider))?
+  let mut cfg = server_cfg_builder_with(SharedCfg::clone(provider))?
     .with_no_client_auth()
-    .with_cert_resolver(Arc::new(SingleCertAndKey::from(Arc::clone(certified))));
+    .with_cert_resolver(SharedCfg::new(SingleCertAndKey::from(SharedCfg::clone(
+      certified,
+    ))));
   cfg.alpn_protocols = alpn;
-  Ok(Arc::new(cfg))
+  Ok(SharedCfg::new(cfg))
 }
 
 /// Builds one server configuration around the shared certified key.
@@ -204,13 +186,9 @@ fn build_cfg_with(
 /// # Errors
 ///
 /// Returns [`CertError::Rustls`] when rustls rejects the configuration.
-#[expect(
-  clippy::disallowed_types,
-  reason = "rustls requires Arc for shared TLS config"
-)]
 pub fn build_cfg(
-  certified: &Arc<CertifiedKey>,
+  certified: &SharedCfg<CertifiedKey>,
   alpn: Vec<Vec<u8>>,
 ) -> Result<SharedCfg<ServerConfig>, CertError> {
-  build_cfg_with(certified, &Arc::new(default_provider()), alpn)
+  build_cfg_with(certified, &SharedCfg::new(default_provider()), alpn)
 }
