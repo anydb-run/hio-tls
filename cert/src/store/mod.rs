@@ -7,7 +7,7 @@ use core::{
   cell::{Cell, RefCell},
   time::Duration,
 };
-use std::{rc::Rc, time::SystemTime};
+use std::{borrow::Cow, rc::Rc, time::SystemTime};
 
 use hio_cert_trait::{CertBundle, CertLoader, ExpiredCert};
 use hio_exec::{Either, JoinHandle, select, sleep, spawn_local, timeout};
@@ -19,7 +19,9 @@ use rustls::ServerConfig;
 
 use self::{evict::FlightGuard, state::State};
 use crate::{
-  CertStoreCfg, Clock, SharedCfg, SharedQuicServerConfig, bundle::prepare, host::norm_host,
+  CertStoreCfg, Clock, SharedCfg, SharedQuicServerConfig,
+  bundle::prepare,
+  host::{is_valid_host, norm_host},
 };
 
 /// Host key of the cache, normalized to lower case; the empty key is the
@@ -167,8 +169,10 @@ struct Inner<L: CertLoader, C: Clock> {
   clock: C,
   /// Cache state.
   state: RefCell<State>,
-  /// Wakes every task waiting for an in-flight slot.
+  /// Wakes the next task waiting for an in-flight slot.
   slot: Notify,
+  /// Number of tasks currently waiting in [`CertStore::wait_slot`].
+  slot_waiters: Cell<usize>,
 }
 
 /// Single-core dynamic certificate cache.
@@ -208,6 +212,7 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
         clock,
         state: RefCell::new(state),
         slot: Notify::new(),
+        slot_waiters: Cell::new(0),
       }),
     }
   }
@@ -247,6 +252,9 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
   /// of these entries. Waiters retry after that load releases its slot.
   pub fn invalidate(&self, host: &str) {
     let norm = norm_host(Some(host));
+    if !is_valid_host(norm.as_ref()) {
+      return;
+    }
     self.inner.state.borrow_mut().invalidate(norm.as_ref());
   }
 
@@ -294,16 +302,67 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
     SweepHandle { stop, _join: join }
   }
 
+  /// Wakes the next task waiting for an in-flight slot, if any is queued.
+  #[inline]
+  fn relay_slot(&self) {
+    if self.inner.slot_waiters.get() > 0 {
+      self.inner.slot.notify_one();
+    }
+  }
+
+  /// Waits for an in-flight slot release while tracking the queued waiter count.
+  async fn wait_slot(&self) {
+    struct SlotWait<'a> {
+      cnt: &'a Cell<usize>,
+    }
+
+    impl Drop for SlotWait<'_> {
+      #[inline]
+      fn drop(&mut self) {
+        self.cnt.set(self.cnt.get() - 1);
+      }
+    }
+
+    self
+      .inner
+      .slot_waiters
+      .set(self.inner.slot_waiters.get() + 1);
+    let _guard = SlotWait {
+      cnt: &self.inner.slot_waiters,
+    };
+    self.inner.slot.notified().await;
+  }
+
   /// Resolves one entry and shares a cache miss through singleflight.
   async fn resolve(&self, host: Option<&str>) -> Option<Rc<Entry>> {
-    let norm = norm_host(host);
+    let (norm, has_host) = match host {
+      None => (Cow::Borrowed(""), false),
+      Some(raw) => {
+        let norm = norm_host(Some(raw));
+        if !is_valid_host(norm.as_ref()) {
+          return None;
+        }
+        (norm, true)
+      }
+    };
     let host_key = norm.as_ref();
+    let req_host = has_host.then_some(host_key);
+    let mut slot_woken = false;
     loop {
       let now = self.inner.clock.now();
       let lookup = self.inner.state.borrow_mut().lookup(host_key, now);
       match lookup {
-        Lookup::Hit(entry) => return Some(entry),
+        Lookup::Hit(entry) => {
+          if slot_woken {
+            self.relay_slot();
+          }
+          return Some(entry);
+        }
         Lookup::Expired(expired) => {
+          if slot_woken {
+            slot_woken = false;
+            self.relay_slot();
+          }
           self.remove_expired(&expired).await;
           // Reload once through the normal path; a certificate the loader still
           // reports expired lands in the negative cache instead of looping.
@@ -313,10 +372,17 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
       }
       let negative = self.inner.state.borrow_mut().neg_active(host_key, now);
       if negative {
+        if slot_woken {
+          self.relay_slot();
+        }
         return None;
       }
       match self.claim_flight(host_key) {
         Flight::Wait(load) => {
+          if slot_woken {
+            slot_woken = false;
+            self.relay_slot();
+          }
           load.notify.notified().await;
           continue;
         }
@@ -326,7 +392,8 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
           if self.inner.cfg.max_inflight_load == 0 {
             return None;
           }
-          self.inner.slot.notified().await;
+          self.wait_slot().await;
+          slot_woken = true;
           continue;
         }
         Flight::Lead(load) => {
@@ -336,7 +403,7 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
             inner: &self.inner,
             key: &load.key,
           };
-          return self.load(&load, host).await;
+          return self.load(&load, req_host).await;
         }
       }
     }

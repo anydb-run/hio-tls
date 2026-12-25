@@ -8,6 +8,10 @@ use core::str::from_utf8;
 
 /// Cap on a TLS ClientHello handshake message, framing excluded.
 pub(super) const MAX_CLIENT_HELLO: usize = 16 * 1024;
+/// Maximum byte length of a valid DNS `host_name` in TLS SNI (RFC 1035 / 6066).
+const MAX_SNI_HOST_LEN: usize = 253;
+/// Maximum byte length of a single DNS label (RFC 1035).
+const MAX_SNI_LABEL_LEN: usize = 63;
 /// TLSPlaintext record content type for Handshake.
 const CONTENT_HANDSHAKE: u8 = 0x16;
 /// Handshake message type for ClientHello.
@@ -211,30 +215,83 @@ pub fn parse_client_hello_sni(mut body: &[u8]) -> Option<Box<str>> {
 
   // extensions (u16 total len + extension entries)
   let ext_span = take_u16_slice(&mut body)?;
+  if !body.is_empty() {
+    return None;
+  }
   let mut cursor = ext_span;
+  let mut sni = None;
   while !cursor.is_empty() {
     let ext_type = read_u16(&mut cursor)?;
     let ext_data = take_u16_slice(&mut cursor)?;
     if ext_type == EXT_SERVER_NAME {
-      return parse_server_name_ext(ext_data);
+      if sni.is_some() {
+        return None;
+      }
+      sni = Some(parse_server_name_ext(ext_data)?);
     }
   }
-  None
+  sni
+}
+
+/// Whether `raw` is a valid ASCII DNS `host_name` for RFC 6066 SNI.
+///
+/// Enforces the 253-byte name limit, 63-byte label limit, non-empty labels
+/// (rejecting leading, trailing or consecutive dots), and ASCII LDH hostname
+/// syntax without control characters, whitespace, or leading/trailing hyphens.
+fn is_valid_sni_host(raw: &[u8]) -> bool {
+  if raw.is_empty() || raw.len() > MAX_SNI_HOST_LEN {
+    return false;
+  }
+  let mut label_len = 0usize;
+  let mut prev_hyphen = false;
+  for &byte in raw {
+    match byte {
+      b'.' => {
+        if label_len == 0 || label_len > MAX_SNI_LABEL_LEN || prev_hyphen {
+          return false;
+        }
+        label_len = 0;
+        prev_hyphen = false;
+      }
+      b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => {
+        label_len += 1;
+        if label_len > MAX_SNI_LABEL_LEN {
+          return false;
+        }
+        prev_hyphen = false;
+      }
+      b'-' => {
+        if label_len == 0 || label_len >= MAX_SNI_LABEL_LEN {
+          return false;
+        }
+        label_len += 1;
+        prev_hyphen = true;
+      }
+      _ => return false,
+    }
+  }
+  label_len > 0 && label_len <= MAX_SNI_LABEL_LEN && !prev_hyphen
 }
 
 /// Parses RFC 6066 `ServerNameList` extension payload for `host_name`.
 fn parse_server_name_ext(mut data: &[u8]) -> Option<Box<str>> {
   let mut list = take_u16_slice(&mut data)?;
+  if !data.is_empty() || list.is_empty() {
+    return None;
+  }
+  let mut host: Option<&str> = None;
   while !list.is_empty() {
     let (&name_type, rest) = list.split_first()?;
     list = rest;
-    let host_raw = take_u16_slice(&mut list)?;
-    if name_type == NAME_TYPE_HOST && !host_raw.is_empty() {
-      let host = from_utf8(host_raw).ok()?;
-      return Some(Box::from(host));
+    let item = take_u16_slice(&mut list)?;
+    if name_type == NAME_TYPE_HOST {
+      if host.is_some() || !is_valid_sni_host(item) {
+        return None;
+      }
+      host = Some(from_utf8(item).ok()?);
     }
   }
-  None
+  host.map(Box::from)
 }
 
 /// Reads a big-endian `u16` and advances `cursor`.

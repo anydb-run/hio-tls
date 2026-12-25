@@ -266,3 +266,118 @@ fn non_client_hello_or_truncated_wire_fails_without_panic() {
     }
   }
 }
+
+/// Builds a ClientHello body with raw `server_name` extension payload bytes.
+fn build_client_hello_raw_sni_ext(ext_data: &[u8]) -> Vec<u8> {
+  let mut body = Vec::new();
+  body.extend_from_slice(&[0x03, 0x03]);
+  body.extend_from_slice(&[0xAB; 32]);
+  body.push(0);
+  body.extend_from_slice(&2u16.to_be_bytes());
+  body.extend_from_slice(&[0x13, 0x01]);
+  body.extend_from_slice(&[1, 0]);
+
+  let mut ext_buf = Vec::new();
+  ext_buf.extend_from_slice(&0u16.to_be_bytes());
+  ext_buf.extend_from_slice(&(ext_data.len() as u16).to_be_bytes());
+  ext_buf.extend_from_slice(ext_data);
+  body.extend_from_slice(&(ext_buf.len() as u16).to_be_bytes());
+  body.extend_from_slice(&ext_buf);
+  body
+}
+
+/// Builds one `ServerNameList` payload from `(name_type, name_bytes)` entries.
+fn build_server_name_ext(entries: &[(u8, &[u8])], trailing: &[u8]) -> Vec<u8> {
+  let mut list = Vec::new();
+  for (kind, name) in entries {
+    list.push(*kind);
+    list.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    list.extend_from_slice(name);
+  }
+  let mut ext_data = Vec::new();
+  ext_data.extend_from_slice(&(list.len() as u16).to_be_bytes());
+  ext_data.extend_from_slice(&list);
+  ext_data.extend_from_slice(trailing);
+  ext_data
+}
+
+#[test]
+fn sni_parser_rejects_invalid_dns_names_duplicates_and_trailing_bytes() {
+  // Duplicate host_name entries inside one ServerNameList.
+  let dup = build_server_name_ext(&[(0, b"a.example.com"), (0, b"b.example.com")], &[]);
+  assert_eq!(
+    parse_client_hello_sni(&build_client_hello_raw_sni_ext(&dup)),
+    None
+  );
+
+  // Trailing garbage bytes after ServerNameList inside extension_data.
+  let trailing = build_server_name_ext(&[(0, b"a.example.com")], &[0xDE, 0xAD]);
+  assert_eq!(
+    parse_client_hello_sni(&build_client_hello_raw_sni_ext(&trailing)),
+    None
+  );
+
+  // Empty ServerNameList and empty host_name.
+  assert_eq!(
+    parse_client_hello_sni(&build_client_hello_raw_sni_ext(&build_server_name_ext(
+      &[],
+      &[]
+    ))),
+    None
+  );
+  assert_eq!(
+    parse_client_hello_sni(&build_client_hello_raw_sni_ext(&build_server_name_ext(
+      &[(0, b"")],
+      &[]
+    ))),
+    None
+  );
+
+  // Control characters, NUL, whitespace, non-ASCII, empty labels, overlong names/labels.
+  let overlong_host = format!(
+    "{}.{}.{}.example",
+    "a".repeat(60),
+    "b".repeat(60),
+    "c".repeat(126)
+  );
+  assert!(overlong_host.len() > 253);
+  let overlong_label = format!("{}.example.com", "a".repeat(64));
+  let invalid_hosts: [&[u8]; 12] = [
+    b"bad\0.example.com",
+    b"bad\n.example.com",
+    b"bad name.example.com",
+    b"bad_host.example.com",
+    b".example.com",
+    b"a..example.com",
+    b"example.com.",
+    b"-bad.example.com",
+    b"bad-.example.com",
+    b"*.example.com",
+    overlong_host.as_bytes(),
+    overlong_label.as_bytes(),
+  ];
+  for raw in invalid_hosts {
+    let ext = build_server_name_ext(&[(0, raw)], &[]);
+    assert_eq!(
+      parse_client_hello_sni(&build_client_hello_raw_sni_ext(&ext)),
+      None,
+      "must reject invalid host {:?}",
+      String::from_utf8_lossy(raw)
+    );
+  }
+
+  // Max legal length (253 bytes, 63-byte labels) is accepted.
+  let legal_253 = format!(
+    "{}.{}.{}.{}.com",
+    "a".repeat(63),
+    "b".repeat(63),
+    "c".repeat(63),
+    "d".repeat(57)
+  );
+  assert_eq!(legal_253.len(), 253);
+  let ok_ext = build_server_name_ext(&[(0, legal_253.as_bytes())], &[]);
+  assert_eq!(
+    parse_client_hello_sni(&build_client_hello_raw_sni_ext(&ok_ext)).as_deref(),
+    Some(legal_253.as_str())
+  );
+}

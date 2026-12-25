@@ -2,7 +2,8 @@
 
 use core::{
   future::{Future, poll_fn},
-  task::{Context, Poll, Waker},
+  ptr::from_ref,
+  task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
   time::Duration,
 };
 use std::{
@@ -94,6 +95,8 @@ struct LoaderInner {
   fallback: RefCell<Option<CertBundle>>,
   /// Load calls.
   load_cnt: Cell<usize>,
+  /// Recorded host arguments passed to `CertLoader::load`.
+  load_hosts: RefCell<Vec<Option<String>>>,
   /// Removal reports.
   removed: RefCell<Vec<Removed>>,
   /// Whether the next load fails.
@@ -125,6 +128,7 @@ impl TestLoader {
         bundle_map: RefCell::new(HashMap::new()),
         fallback: RefCell::new(None),
         load_cnt: Cell::new(0),
+        load_hosts: RefCell::new(Vec::new()),
         removed: RefCell::new(Vec::new()),
         fail: Cell::new(false),
         hang: Cell::new(false),
@@ -153,6 +157,11 @@ impl TestLoader {
   /// Number of load calls so far.
   fn load_cnt(&self) -> usize {
     self.inner.load_cnt.get()
+  }
+
+  /// Recorded host arguments passed to `CertLoader::load`.
+  fn load_hosts(&self) -> Vec<Option<String>> {
+    self.inner.load_hosts.borrow().clone()
   }
 
   /// Removal reports so far.
@@ -201,6 +210,7 @@ impl CertLoader for TestLoader {
     let track = inner.track.get();
     async move {
       inner.load_cnt.set(inner.load_cnt.get() + 1);
+      inner.load_hosts.borrow_mut().push(host.clone());
       if hang {
         sleep(Duration::from_secs(3600)).await;
       }
@@ -639,20 +649,84 @@ fn a_mixed_case_host_shares_the_normalized_key() {
   let clock = TestClock::new(BASE_SEC);
   let loader = TestLoader::new();
   let raw = "MiXeD.Example.COM";
-  loader.add(raw, cert(LEAF_2027, None).bundle);
+  loader.add("mixed.example.com", cert(LEAF_2027, None).bundle);
   let store = store(&loader, &clock, CertStoreCfg::new());
 
   run(async {
     assert!(store.resolve_tcp(Some(raw)).await.is_some());
+    assert_eq!(
+      loader.load_hosts(),
+      vec![Some("mixed.example.com".to_owned())]
+    );
     let before = loader.load_cnt();
     assert!(
       store.resolve_tcp(Some("mixed.example.com")).await.is_some(),
       "the lower-case host hits the same entry"
     );
+    assert!(
+      store
+        .resolve_tcp(Some("Mixed.Example.COM."))
+        .await
+        .is_some(),
+      "a trailing-dot variant shares the normalized entry"
+    );
     assert_eq!(loader.load_cnt(), before, "no second load");
   });
   store.invalidate("mixed.EXAMPLE.com");
   assert_eq!(store.cert_cnt(), 0, "invalidate drops the entry");
+}
+
+#[test]
+fn concurrent_case_and_trailing_dot_variants_share_one_normalized_load() {
+  let clock = TestClock::new(BASE_SEC);
+  let loader = TestLoader::new();
+  loader.add("api.example.com", cert(LEAF_2027, None).bundle);
+  loader.yield_next();
+  let store = store(&loader, &clock, CertStoreCfg::new());
+
+  run(async {
+    let ((a, b), c) = join(
+      join(
+        store.resolve_tcp(Some("Api.Example.COM")),
+        store.resolve_tcp(Some("api.example.com")),
+      ),
+      store.resolve_tcp(Some("Api.Example.COM.")),
+    )
+    .await;
+    assert!(a.is_some() && b.is_some() && c.is_some());
+  });
+  assert_eq!(loader.load_cnt(), 1);
+  assert_eq!(
+    loader.load_hosts(),
+    vec![Some("api.example.com".to_owned())]
+  );
+}
+
+#[test]
+fn invalid_host_is_rejected_without_touching_loader_or_negative_cache() {
+  let clock = TestClock::new(BASE_SEC);
+  let loader = TestLoader::new();
+  loader.set_fallback(cert(LEAF_2027, Some(CertScope::Default)).bundle);
+  let store = store(&loader, &clock, CertStoreCfg::new());
+
+  let overlong = format!("{}.example.com", "a".repeat(250));
+  run(async {
+    for invalid in [
+      "",
+      ".",
+      ".example.com",
+      "a..example.com",
+      "bad\0.com",
+      &overlong,
+    ] {
+      assert!(
+        store.resolve_tcp(Some(invalid)).await.is_none(),
+        "{invalid:?}"
+      );
+    }
+  });
+  assert_eq!(loader.load_cnt(), 0);
+  assert_eq!(store.neg_cnt(), 0);
 }
 
 #[test]
@@ -1310,5 +1384,152 @@ fn high_churn_evictions_invalidations_and_sweeps_stay_bounded() {
     }
     assert!(store.cert_cnt() <= 64);
     assert!(store.resolve_tcp(Some("h511.example")).await.is_some());
+  });
+}
+
+fn counting_waker(cnt: &Cell<usize>) -> Waker {
+  unsafe fn clone(ptr: *const ()) -> RawWaker {
+    RawWaker::new(ptr, &VTABLE)
+  }
+  unsafe fn wake(ptr: *const ()) {
+    // SAFETY: `ptr` comes from `core::ptr::from_ref(cnt)` which outlives all wakes in the test.
+    let cnt = unsafe { &*ptr.cast::<Cell<usize>>() };
+    cnt.set(cnt.get() + 1);
+  }
+  unsafe fn drop(_ptr: *const ()) {}
+  static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake, drop);
+  let raw = RawWaker::new(from_ref(cnt).cast::<()>(), &VTABLE);
+  // SAFETY: `cnt` stays pinned on the test stack until after all waiters are dropped.
+  unsafe { Waker::from_raw(raw) }
+}
+
+#[test]
+fn slot_release_wakes_only_one_waiter_without_thundering_herd() {
+  let clock = TestClock::new(BASE_SEC);
+  let loader = TestLoader::new();
+  loader.set_fallback(cert(LEAF_2027, None).bundle);
+  loader.hang_next();
+  let cfg = CertStoreCfg::new().with_max_inflight_load(1);
+  let store = store(&loader, &clock, cfg);
+
+  run(async {
+    let mut cx_noop = Context::from_waker(Waker::noop());
+    let mut owner = Box::pin(store.resolve_tcp(Some("lead.example")));
+    assert!(owner.as_mut().poll(&mut cx_noop).is_pending());
+
+    let hosts: Vec<String> = (0..256_usize)
+      .map(|idx| format!("w{idx}.example"))
+      .collect();
+    let wake_cnt = Cell::new(0usize);
+    let waker = counting_waker(&wake_cnt);
+    let mut cx = Context::from_waker(&waker);
+    let mut waiters: Vec<_> = hosts
+      .iter()
+      .map(|host| {
+        let mut fut = Box::pin(store.resolve_tcp(Some(host)));
+        assert!(fut.as_mut().poll(&mut cx).is_pending());
+        fut
+      })
+      .collect();
+    assert_eq!(wake_cnt.get(), 0);
+
+    // Dropping the hung owner frees 1 slot and must wake exactly 1 waiter.
+    drop(owner);
+    assert_eq!(
+      wake_cnt.get(),
+      1,
+      "releasing one slot must wake only 1 of 256 queued waiters"
+    );
+
+    // Drive the first woken waiter to completion; each completion relays 1 slot.
+    let first = waiters.remove(0);
+    assert!(first.await.is_some());
+    assert_eq!(wake_cnt.get(), 2);
+
+    // Clean up remaining waiters before `wake_cnt` leaves scope.
+    drop(waiters);
+  });
+}
+
+#[test]
+fn slot_relay_wakes_subsequent_waiters_after_cache_hit_and_singleflight_join() {
+  let clock = TestClock::new(BASE_SEC);
+  let loader = TestLoader::new();
+  let wild = cert(LEAF_2027, Some(CertScope::Wildcard));
+  loader.add("a.example.test", wild.bundle);
+  loader.add("other.test", cert(LEAF_2027, None).bundle);
+  loader.yield_next();
+  let cfg = CertStoreCfg::new().with_max_inflight_load(2);
+  let store = store(&loader, &clock, cfg);
+
+  run(async {
+    let mut cx = Context::from_waker(Waker::noop());
+    // Claim both slots: `lead_a` yields for wildcard `*.example.test`; `lead_c` hangs.
+    let mut lead_a = Box::pin(store.resolve_tcp(Some("a.example.test")));
+    poll_pending(lead_a.as_mut()).await;
+    loader.hang_next();
+    let mut lead_c = Box::pin(store.resolve_tcp(Some("c.example.test")));
+    assert!(lead_c.as_mut().poll(&mut cx).is_pending());
+
+    // Queue 4 waiters on `slot`:
+    // 1. `hit_wild`: will hit wildcard cache populated by `lead_a`.
+    // 2. `join_first`: will claim the slot relayed by `hit_wild` for `"join.test"`.
+    // 3. `join_second`: will join `join_first`'s Flight::Wait once `lead_c` drops.
+    // 4. `tail`: needs `join_second` to relay the freed slot to resolve.
+    let wake_tail = Cell::new(0usize);
+    let waker_tail = counting_waker(&wake_tail);
+    let mut cx_tail = Context::from_waker(&waker_tail);
+
+    let mut hit_wild = Box::pin(store.resolve_tcp(Some("b.example.test")));
+    assert!(hit_wild.as_mut().poll(&mut cx).is_pending());
+    let mut join_first = Box::pin(store.resolve_tcp(Some("join.test")));
+    assert!(join_first.as_mut().poll(&mut cx).is_pending());
+    let mut join_second = Box::pin(store.resolve_tcp(Some("join.test")));
+    assert!(join_second.as_mut().poll(&mut cx).is_pending());
+    let mut tail = Box::pin(store.resolve_tcp(Some("other.test")));
+    assert!(tail.as_mut().poll(&mut cx_tail).is_pending());
+
+    // `lead_a` completes: caches wildcard `*.example.test` and wakes `hit_wild`.
+    assert!(lead_a.await.is_some());
+    assert_eq!(wake_tail.get(), 0, "tail is still queued");
+
+    // `hit_wild` hits cache without claiming a slot and relays wakeup to `join_first`.
+    assert!(hit_wild.await.is_some());
+    assert_eq!(wake_tail.get(), 0, "tail is still queued");
+
+    // `join_first` claims the freed slot for `"join.test"` and hangs.
+    loader.hang_next();
+    assert!(join_first.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(wake_tail.get(), 0, "both slots are occupied again");
+
+    // Dropping `lead_c` frees 1 slot and wakes `join_second`.
+    drop(lead_c);
+    assert_eq!(wake_tail.get(), 0, "tail is still behind join_second");
+
+    // `join_second` joins `join_first`'s Flight::Wait without claiming a slot
+    // and must relay the freed slot wakeup to `tail`.
+    assert!(join_second.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+      wake_tail.get(),
+      1,
+      "join_second must relay the slot wakeup to tail"
+    );
+
+    // `tail` now resolves immediately without waiting for `join_first`.
+    assert!(tail.await.is_some());
+
+    // Ensure no stale permit accumulates after the queue drains: filling both
+    // slots again must make a new waiter park cleanly without spurious wakes.
+    drop(join_second);
+    drop(join_first);
+    loader.hang_next();
+    let mut hold_1 = Box::pin(store.resolve_tcp(Some("hold1.test")));
+    assert!(hold_1.as_mut().poll(&mut cx).is_pending());
+    loader.hang_next();
+    let mut hold_2 = Box::pin(store.resolve_tcp(Some("hold2.test")));
+    assert!(hold_2.as_mut().poll(&mut cx).is_pending());
+    let mut parked = Box::pin(store.resolve_tcp(Some("parked.test")));
+    assert!(parked.as_mut().poll(&mut cx).is_pending());
+    drop((parked, hold_2, hold_1));
   });
 }

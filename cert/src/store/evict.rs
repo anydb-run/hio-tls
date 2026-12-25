@@ -242,10 +242,10 @@ impl<L: CertLoader, C: Clock> Drop for FlightGuard<'_, L, C> {
     if let Some(load) = load {
       load.notify.notify_waiter_li();
     }
-    // Broadcast instead of waking only the front waiter: the woken task may
-    // answer from the cache without claiming the freed slot, which would
-    // strand every waiter behind it. A broadcast never stores a permit, so an
-    // idle release cannot fake a later wakeup.
-    self.inner.slot.notify_waiter_li();
+    // Wake only the front slot waiter when one is queued, avoiding both
+    // O(W) thundering-herd wakeups and permit accumulation on an empty queue.
+    if self.inner.slot_waiters.get() > 0 {
+      self.inner.slot.notify_one();
+    }
   }
 }
