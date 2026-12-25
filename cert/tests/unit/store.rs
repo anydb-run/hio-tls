@@ -7,7 +7,7 @@ use super::*;
   clippy::disallowed_types,
   reason = "rustls requires Arc for shared TLS configuration"
 )]
-fn dummy_entry(epoch: u64) -> Rc<Entry> {
+fn dummy_entry(epoch: u64, not_after: SystemTime) -> Rc<Entry> {
   let build = || {
     Arc::new(
       ServerConfig::builder_with_provider(Arc::new(rustls_graviola_quic::default_provider()))
@@ -20,7 +20,7 @@ fn dummy_entry(epoch: u64) -> Rc<Entry> {
   Rc::new(Entry {
     tcp: build(),
     quic: build(),
-    not_after: SystemTime::UNIX_EPOCH,
+    not_after,
     sha256: [0; 32],
     loaded_host: None,
     epoch,
@@ -36,7 +36,7 @@ fn lru_hits_keep_the_index_in_sync() {
     .with_max_cert_cnt(4);
   let mut state = State::new(&cfg);
   let key: Key = Rc::from("host.example");
-  let entry = dummy_entry(0);
+  let entry = dummy_entry(0, SystemTime::UNIX_EPOCH);
   state.exact.insert(Rc::clone(&key), Rc::clone(&entry));
   for _ in 0..10_000 {
     state.touch(Rc::clone(&key), Place::Exact, &entry);
@@ -56,7 +56,7 @@ fn lru_index_tracks_insert_evict_and_remove() {
   let mut state = State::new(&cfg);
   for idx in 0..32u64 {
     let key: Key = Rc::from(format!("h{idx}.example").as_str());
-    let entry = dummy_entry(idx);
+    let entry = dummy_entry(idx, SystemTime::UNIX_EPOCH);
     state.exact.insert(Rc::clone(&key), Rc::clone(&entry));
     state.policy_insert(
       SlotRef {
@@ -82,7 +82,7 @@ fn lru_reinsert_drops_the_old_sequence() {
   let mut state = State::new(&cfg);
   let key: Key = Rc::from("dup.example");
   for epoch in 0..8u64 {
-    let entry = dummy_entry(epoch);
+    let entry = dummy_entry(epoch, SystemTime::UNIX_EPOCH);
     let old = state.exact.insert(Rc::clone(&key), Rc::clone(&entry));
     if let Some(old) = old {
       state.unlink_lru(&old);
@@ -134,27 +134,60 @@ fn s3fifo_stays_in_sync_across_ten_thousand_evictions_invalidations_and_sweeps()
     .with_evict_policy(EvictPolicy::S3Fifo)
     .with_max_cert_cnt(1024);
   let mut state = State::new(&cfg);
+  let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+  let live_not_after = now + Duration::from_secs(7 * 86_400);
 
-  for idx in 0..10_000_u64 {
-    let key: Key = Rc::from(format!("h{idx}.example").as_str());
-    let entry = dummy_entry(idx);
+  // Phase 1: fill all 1024 slots with non-expiring entries, then force >8,000 genuine
+  // S3-FIFO capacity evictions with matching non-zero epochs on Entry and SlotRef.
+  for epoch in 1..=9_500_u64 {
+    let key: Key = Rc::from(format!("h{epoch}.example").as_str());
+    let entry = dummy_entry(epoch, live_not_after);
     state.exact.insert(Rc::clone(&key), Rc::clone(&entry));
     state.policy_insert(
       SlotRef {
         key: Rc::clone(&key),
         place: Place::Exact,
-        epoch: idx + 1,
+        epoch,
       },
       &entry,
     );
-    if idx % 3 == 0 && idx >= 1 {
-      let stale = format!("h{}.example", idx - 1);
+    if epoch >= 1024 {
+      assert_eq!(state.entry_cnt(), 1024);
+    }
+    assert_eq!(state.s3fifo.len(), state.entry_cnt());
+  }
+  assert!(!state.exact.contains_key("h1.example"));
+  assert!(state.exact.contains_key("h9500.example"));
+
+  // Phase 2: interleave genuine capacity evictions, invalidations, and selective sweeps
+  // where only specific expired batches are dropped by `sweep(now)`.
+  for epoch in 9_501_u64..=12_000_u64 {
+    let key: Key = Rc::from(format!("h{epoch}.example").as_str());
+    let not_after = if epoch % 250 == 0 {
+      now
+    } else {
+      live_not_after
+    };
+    let entry = dummy_entry(epoch, not_after);
+    state.exact.insert(Rc::clone(&key), Rc::clone(&entry));
+    state.policy_insert(
+      SlotRef {
+        key: Rc::clone(&key),
+        place: Place::Exact,
+        epoch,
+      },
+      &entry,
+    );
+    if epoch % 5 == 0 {
+      let stale = format!("h{}.example", epoch - 1);
       state.invalidate(&stale);
     }
-    if idx % 500 == 0 {
-      let _ = state.sweep(SystemTime::UNIX_EPOCH);
+    if epoch % 500 == 0 {
+      let _ = state.sweep(now);
     }
     assert!(state.entry_cnt() <= 1024);
     assert_eq!(state.s3fifo.len(), state.entry_cnt());
   }
+  assert!(state.entry_cnt() > 500);
+  assert!(state.exact.contains_key("h11998.example"));
 }
