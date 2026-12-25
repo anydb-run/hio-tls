@@ -48,5 +48,6 @@ pub use error::{Result, TlsError};
 pub use ktls::{ktls_cipher, ktls_key_of_raw, ktls_key_of_secret, ktls_version};
 pub use stream::{
   KtlsState, SecretExtract, SniFuture, SniResolve, TlsAcceptor, TlsConnector, TlsIo, TlsReadHalf,
-  TlsReadIo, TlsSplit, TlsState, TlsStream, TlsWriteHalf, USER_TLS_SIZE, parse_client_hello_sni,
+  TlsReadIo, TlsSplit, TlsSplitPair, TlsState, TlsStream, TlsWriteHalf, USER_TLS_SIZE,
+  parse_client_hello_sni,
 };

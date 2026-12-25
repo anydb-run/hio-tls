@@ -60,6 +60,9 @@ pub use idle::TlsState;
 use sni::SniSniffer;
 pub use sni::parse_client_hello_sni;
 pub use split::{TlsReadHalf, TlsSplit, TlsWriteHalf};
+
+/// Owned read and write halves returned by [`TlsStream::into_split_with`].
+pub type TlsSplitPair<R, W> = (TlsReadHalf<R, W>, TlsWriteHalf<R, W>);
 #[cfg(test)]
 use state::{PlainBuf, Step, TlsMode, Want};
 use state::{TlsCore, UserTlsState};
@@ -322,14 +325,7 @@ impl<S: TlsIo> TlsStream<S> {
   /// its keys over, for example because the handshake left session tickets
   /// queued, keeps running the userspace machine: the two halves no longer own
   /// the transport as one value and cannot install the keys themselves.
-  #[expect(
-    clippy::type_complexity,
-    reason = "the two halves are the point of the split and stay a single return value"
-  )]
-  pub fn into_split_with<R, W>(
-    self,
-    split: impl FnOnce(S) -> (R, W),
-  ) -> (TlsReadHalf<R, W>, TlsWriteHalf<R, W>)
+  pub fn into_split_with<R, W>(self, split: impl FnOnce(S) -> (R, W)) -> TlsSplitPair<R, W>
   where
     R: TlsReadIo,
     W: AsyncWriteRentVec,
