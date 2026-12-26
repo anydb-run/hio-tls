@@ -188,6 +188,24 @@ fn prepare_reads_utc_and_generalized_time_expiry() {
     hio_fixture::KEY_DER.to_vec().into_boxed_slice(),
   );
   assert!(prepare(invalid, &cfg).is_err());
+}
+
+#[test]
+fn prepare_applies_ktls_switch_only_to_tcp() {
+  let default_cfg = CertStoreCfg::new();
+  assert!(!default_cfg.ktls());
+  let default_bundle = CertBundle::der(
+    vec![
+      hio_fixture::EXPIRING_2027_CERT_DER
+        .to_vec()
+        .into_boxed_slice(),
+    ],
+    hio_fixture::KEY_DER.to_vec().into_boxed_slice(),
+  );
+  let prepared_default = prepare(default_bundle, &default_cfg).expect("default prepare succeeds");
+  assert!(!prepared_default.tcp.enable_secret_extraction);
+  assert!(prepared_default.tcp.send_tls13_tickets > 0);
+  assert!(!prepared_default.quic.enable_secret_extraction);
 
   let ktls_cfg = CertStoreCfg::new()
     .with_alpn_tcp(vec![b"postgresql".to_vec()])

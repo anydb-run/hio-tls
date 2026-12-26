@@ -147,6 +147,16 @@ pub fn build_server_config(
   Ok(cfg)
 }
 
+/// Applies the kTLS secret-extraction and ticket suppression policy to `cfg`.
+fn apply_ktls(cfg: &mut ServerConfig, ktls: bool) {
+  if ktls {
+    // kTLS needs the traffic secrets, and a TLS 1.3 ticket is a post-handshake
+    // record the kernel cannot hand back to userspace once it owns the socket.
+    cfg.enable_secret_extraction = true;
+    cfg.send_tls13_tickets = 0;
+  }
+}
+
 /// Builds a shared kTLS-ready server configuration with traffic-secret
 /// extraction enabled and TLS 1.3 session tickets disabled.
 ///
@@ -158,10 +168,7 @@ pub fn build_ktls_server_cfg(
   alpn: Vec<Vec<u8>>,
 ) -> Result<SharedCfg<ServerConfig>, CertError> {
   let mut cfg = build_server_config(bundle, alpn)?;
-  // kTLS needs the traffic secrets, and a TLS 1.3 ticket is a post-handshake
-  // record the kernel cannot hand back to userspace once it owns the socket.
-  cfg.enable_secret_extraction = true;
-  cfg.send_tls13_tickets = 0;
+  apply_ktls(&mut cfg, true);
   Ok(SharedCfg::new(cfg))
 }
 
@@ -179,12 +186,7 @@ fn build_cfg_with(
       certified,
     ))));
   cfg.alpn_protocols = alpn;
-  if ktls {
-    // kTLS needs the traffic secrets, and a TLS 1.3 ticket is a post-handshake
-    // record the kernel cannot hand back to userspace once it owns the socket.
-    cfg.enable_secret_extraction = true;
-    cfg.send_tls13_tickets = 0;
-  }
+  apply_ktls(&mut cfg, ktls);
   Ok(SharedCfg::new(cfg))
 }
 
