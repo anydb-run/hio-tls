@@ -242,10 +242,7 @@ impl<L: CertLoader, C: Clock> Drop for FlightGuard<'_, L, C> {
     if let Some(load) = load {
       load.notify.notify_waiter_li();
     }
-    // Wake only the front slot waiter when one is queued, avoiding both
-    // O(W) thundering-herd wakeups and permit accumulation on an empty queue.
-    if self.inner.slot_waiters.get() > 0 {
-      self.inner.slot.notify_one();
-    }
+    // Wake only the front slot waiter without leaving a spare permit behind.
+    self.inner.notify_slot();
   }
 }

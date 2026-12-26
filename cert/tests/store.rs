@@ -53,6 +53,8 @@ impl Runtime {
 struct TestClock {
   /// Current instant.
   now: Rc<Cell<SystemTime>>,
+  /// Total number of `Clock::now` calls observed.
+  reads: Rc<Cell<usize>>,
 }
 
 impl TestClock {
@@ -60,6 +62,7 @@ impl TestClock {
   fn new(secs: u64) -> Self {
     Self {
       now: Rc::new(Cell::new(UNIX_EPOCH + Duration::from_secs(secs))),
+      reads: Rc::new(Cell::new(0)),
     }
   }
 
@@ -67,11 +70,17 @@ impl TestClock {
   fn advance(&self, secs: u64) {
     self.now.set(self.now.get() + Duration::from_secs(secs));
   }
+
+  /// Number of `Clock::now` observations recorded so far.
+  fn reads(&self) -> usize {
+    self.reads.get()
+  }
 }
 
 impl Clock for TestClock {
   #[inline]
   fn now(&self) -> SystemTime {
+    self.reads.set(self.reads.get() + 1);
     self.now.get()
   }
 }
@@ -717,6 +726,10 @@ fn invalid_host_is_rejected_without_touching_loader_or_negative_cache() {
       ".example.com",
       "a..example.com",
       "bad\0.com",
+      "127.0.0.1",
+      "0.0.0.0",
+      "999.999.999.999",
+      "12345",
       &overlong,
     ] {
       assert!(
@@ -1531,5 +1544,128 @@ fn slot_relay_wakes_subsequent_waiters_after_cache_hit_and_singleflight_join() {
     let mut parked = Box::pin(store.resolve_tcp(Some("parked.test")));
     assert!(parked.as_mut().poll(&mut cx).is_pending());
     drop((parked, hold_2, hold_1));
+  });
+}
+
+#[test]
+fn slot_wait_has_no_stale_permit_or_spurious_wakeup_across_races() {
+  let cfg = CertStoreCfg::new().with_max_inflight_load(2);
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // 1. Continuous release: L1 and L2 both complete while W1 is woken and unpolled.
+  let clock = TestClock::new(BASE_SEC);
+  let loader = TestLoader::new();
+  loader.set_fallback(cert(LEAF_2027, None).bundle);
+  let s1 = store(&loader, &clock, cfg.clone());
+  run(async {
+    loader.hang_next();
+    let mut l1 = Box::pin(s1.resolve_tcp(Some("l1.example")));
+    assert!(l1.as_mut().poll(&mut cx).is_pending());
+    loader.hang_next();
+    let mut l2 = Box::pin(s1.resolve_tcp(Some("l2.example")));
+    assert!(l2.as_mut().poll(&mut cx).is_pending());
+
+    let mut w1 = Box::pin(s1.resolve_tcp(Some("w1.example")));
+    assert!(w1.as_mut().poll(&mut cx).is_pending());
+
+    drop(l1);
+    drop(l2);
+
+    loader.hang_next();
+    let mut h1 = Box::pin(s1.resolve_tcp(Some("h1.example")));
+    assert!(h1.as_mut().poll(&mut cx).is_pending());
+    loader.hang_next();
+    let mut h2 = Box::pin(s1.resolve_tcp(Some("h2.example")));
+    assert!(h2.as_mut().poll(&mut cx).is_pending());
+
+    let reads_before = clock.reads();
+    let mut parked = Box::pin(s1.resolve_tcp(Some("parked.example")));
+    assert!(parked.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+      clock.reads() - reads_before,
+      1,
+      "continuous release must leave zero stale permits on slot"
+    );
+    drop((parked, h2, h1, w1));
+  });
+
+  // 2. Woken-then-dropped cancellation with empty queue.
+  let clock = TestClock::new(BASE_SEC);
+  let loader = TestLoader::new();
+  loader.set_fallback(cert(LEAF_2027, None).bundle);
+  let s2 = store(
+    &loader,
+    &clock,
+    CertStoreCfg::new().with_max_inflight_load(1),
+  );
+  run(async {
+    loader.hang_next();
+    let mut l1 = Box::pin(s2.resolve_tcp(Some("l1.example")));
+    assert!(l1.as_mut().poll(&mut cx).is_pending());
+    let mut w1 = Box::pin(s2.resolve_tcp(Some("w1.example")));
+    assert!(w1.as_mut().poll(&mut cx).is_pending());
+
+    // L1 wakes W1; W1 is dropped before its next poll while no other waiter is queued.
+    drop(l1);
+    drop(w1);
+
+    loader.hang_next();
+    let mut h1 = Box::pin(s2.resolve_tcp(Some("h1.example")));
+    assert!(h1.as_mut().poll(&mut cx).is_pending());
+
+    let reads_before = clock.reads();
+    let mut parked = Box::pin(s2.resolve_tcp(Some("parked.example")));
+    assert!(parked.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+      clock.reads() - reads_before,
+      1,
+      "cancelling a woken sole waiter must not leave a stale permit for later waiters"
+    );
+    drop((parked, h1));
+  });
+
+  // 3. Double wake followed by cache-hit relay.
+  let clock = TestClock::new(BASE_SEC);
+  let loader = TestLoader::new();
+  loader.add(
+    "a.example.test",
+    cert(LEAF_2027, Some(CertScope::Wildcard)).bundle,
+  );
+  let s3 = store(&loader, &clock, cfg);
+  run(async {
+    loader.hang_next();
+    let mut l1 = Box::pin(s3.resolve_tcp(Some("l1.other")));
+    assert!(l1.as_mut().poll(&mut cx).is_pending());
+    loader.hang_next();
+    let mut l2 = Box::pin(s3.resolve_tcp(Some("l2.other")));
+    assert!(l2.as_mut().poll(&mut cx).is_pending());
+
+    let mut w1 = Box::pin(s3.resolve_tcp(Some("b.example.test")));
+    assert!(w1.as_mut().poll(&mut cx).is_pending());
+    let mut w2 = Box::pin(s3.resolve_tcp(Some("w2.other")));
+    assert!(w2.as_mut().poll(&mut cx).is_pending());
+
+    // Populate wildcard `*.example.test` so W1 hits cache on retry; drop L1 and L2 to wake W1 and W2.
+    drop((l1, l2));
+    assert!(s3.resolve_tcp(Some("a.example.test")).await.is_some());
+    // W1 polls, hits wildcard cache, and calls `notify_slot()` while W2 is already woken.
+    assert!(w1.await.is_some());
+
+    loader.hang_next();
+    let mut h1 = Box::pin(s3.resolve_tcp(Some("h1.other")));
+    assert!(h1.as_mut().poll(&mut cx).is_pending());
+    loader.hang_next();
+    let mut h2 = Box::pin(s3.resolve_tcp(Some("h2.other")));
+    assert!(h2.as_mut().poll(&mut cx).is_pending());
+
+    let reads_before = clock.reads();
+    let mut parked = Box::pin(s3.resolve_tcp(Some("parked.other")));
+    assert!(parked.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+      clock.reads() - reads_before,
+      1,
+      "double wake followed by cache-hit relay must leave zero stale permits"
+    );
+    drop((parked, h2, h1, w2));
   });
 }

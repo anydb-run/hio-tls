@@ -35,6 +35,11 @@ fn wildcard_suffix_rejects_malformed_and_overlong_hosts() {
     "a-.example.com",
     "*.example.com",
     "a\0b.example.com",
+    "127.0.0.1",
+    "0.0.0.0",
+    "999.999.999.999",
+    "12345",
+    "a.b.123",
   ] {
     assert_eq!(wildcard_suffix(invalid), None, "{invalid:?}");
   }
@@ -47,4 +52,5 @@ fn wildcard_suffix_rejects_malformed_and_overlong_hosts() {
   assert_eq!(wildcard_suffix(&long_label), None);
 
   assert_eq!(wildcard_suffix("api.example.com"), Some("example.com"));
+  assert_eq!(wildcard_suffix("123.example.com"), Some("example.com"));
 }

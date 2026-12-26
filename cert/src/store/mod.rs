@@ -12,16 +12,14 @@ use std::{borrow::Cow, rc::Rc, time::SystemTime};
 use hio_cert_trait::{CertBundle, CertLoader, ExpiredCert};
 use hio_exec::{Either, JoinHandle, select, sleep, spawn_local, timeout};
 use hio_signal::ShutdownFlag;
-use hio_sync::Notify;
-use hio_tls::{SniFuture, SniResolve};
+use hio_sync::{Notify, Semaphore};
+use hio_tls::{SniFuture, SniResolve, is_valid_dns_host};
 use log::warn;
 use rustls::ServerConfig;
 
 use self::{evict::FlightGuard, state::State};
 use crate::{
-  CertStoreCfg, Clock, SharedCfg, SharedQuicServerConfig,
-  bundle::prepare,
-  host::{is_valid_host, norm_host},
+  CertStoreCfg, Clock, SharedCfg, SharedQuicServerConfig, bundle::prepare, host::norm_host,
 };
 
 /// Host key of the cache, normalized to lower case; the empty key is the
@@ -169,10 +167,18 @@ struct Inner<L: CertLoader, C: Clock> {
   clock: C,
   /// Cache state.
   state: RefCell<State>,
-  /// Wakes the next task waiting for an in-flight slot.
-  slot: Notify,
-  /// Number of tasks currently waiting in [`CertStore::wait_slot`].
-  slot_waiters: Cell<usize>,
+  /// Wakes the next task waiting for an in-flight slot in FIFO order.
+  slot: Semaphore,
+}
+
+impl<L: CertLoader, C: Clock> Inner<L, C> {
+  /// Hands one slot permit to the front waiter, discarding any surplus when the
+  /// wait queue is empty so no stale permit accumulates.
+  #[inline]
+  pub(super) fn notify_slot(&self) {
+    self.slot.add_permit(1);
+    let _ = self.slot.forget_permit(usize::MAX);
+  }
 }
 
 /// Single-core dynamic certificate cache.
@@ -211,8 +217,7 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
         loader,
         clock,
         state: RefCell::new(state),
-        slot: Notify::new(),
-        slot_waiters: Cell::new(0),
+        slot: Semaphore::new(0),
       }),
     }
   }
@@ -252,7 +257,7 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
   /// of these entries. Waiters retry after that load releases its slot.
   pub fn invalidate(&self, host: &str) {
     let norm = norm_host(Some(host));
-    if !is_valid_host(norm.as_ref()) {
+    if !is_valid_dns_host(norm.as_ref().as_bytes()) {
       return;
     }
     self.inner.state.borrow_mut().invalidate(norm.as_ref());
@@ -302,35 +307,14 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
     SweepHandle { stop, _join: join }
   }
 
-  /// Wakes the next task waiting for an in-flight slot, if any is queued.
-  #[inline]
-  fn relay_slot(&self) {
-    if self.inner.slot_waiters.get() > 0 {
-      self.inner.slot.notify_one();
-    }
-  }
-
-  /// Waits for an in-flight slot release while tracking the queued waiter count.
+  /// Waits for an in-flight slot release in FIFO order.
   async fn wait_slot(&self) {
-    struct SlotWait<'a> {
-      cnt: &'a Cell<usize>,
+    // Discard any orphan permit left by a previously woken waiter cancelled
+    // while no other waiter remained queued.
+    let _ = self.inner.slot.forget_permit(usize::MAX);
+    if let Ok(permit) = self.inner.slot.acquire(1).await {
+      permit.forget();
     }
-
-    impl Drop for SlotWait<'_> {
-      #[inline]
-      fn drop(&mut self) {
-        self.cnt.set(self.cnt.get() - 1);
-      }
-    }
-
-    self
-      .inner
-      .slot_waiters
-      .set(self.inner.slot_waiters.get() + 1);
-    let _guard = SlotWait {
-      cnt: &self.inner.slot_waiters,
-    };
-    self.inner.slot.notified().await;
   }
 
   /// Resolves one entry and shares a cache miss through singleflight.
@@ -339,7 +323,7 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
       None => (Cow::Borrowed(""), false),
       Some(raw) => {
         let norm = norm_host(Some(raw));
-        if !is_valid_host(norm.as_ref()) {
+        if !is_valid_dns_host(norm.as_ref().as_bytes()) {
           return None;
         }
         (norm, true)
@@ -354,14 +338,14 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
       match lookup {
         Lookup::Hit(entry) => {
           if slot_woken {
-            self.relay_slot();
+            self.inner.notify_slot();
           }
           return Some(entry);
         }
         Lookup::Expired(expired) => {
           if slot_woken {
             slot_woken = false;
-            self.relay_slot();
+            self.inner.notify_slot();
           }
           self.remove_expired(&expired).await;
           // Reload once through the normal path; a certificate the loader still
@@ -373,7 +357,7 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
       let negative = self.inner.state.borrow_mut().neg_active(host_key, now);
       if negative {
         if slot_woken {
-          self.relay_slot();
+          self.inner.notify_slot();
         }
         return None;
       }
@@ -381,7 +365,7 @@ impl<L: CertLoader, C: Clock> CertStore<L, C> {
         Flight::Wait(load) => {
           if slot_woken {
             slot_woken = false;
-            self.relay_slot();
+            self.inner.notify_slot();
           }
           load.notify.notified().await;
           continue;

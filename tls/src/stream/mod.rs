@@ -56,7 +56,7 @@ use drive::{SplitShared, Whole};
 use handshake::{flush_via, handshake_via, shutdown_via};
 pub use idle::TlsState;
 use sni::SniSniffer;
-pub use sni::parse_client_hello_sni;
+pub use sni::{is_valid_dns_host, parse_client_hello_sni};
 pub use split::{TlsReadHalf, TlsSplit, TlsWriteHalf};
 
 /// Owned read and write halves returned by [`TlsStream::into_split_with`].

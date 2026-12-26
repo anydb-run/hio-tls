@@ -49,5 +49,5 @@ pub use ktls::{ktls_cipher, ktls_key_of_raw, ktls_key_of_secret, ktls_version};
 pub use stream::{
   KtlsState, SecretExtract, SniFuture, SniResolve, TlsAcceptor, TlsConnector, TlsIo, TlsReadHalf,
   TlsReadIo, TlsSplit, TlsSplitPair, TlsState, TlsStream, TlsWriteHalf, USER_TLS_SIZE,
-  parse_client_hello_sni,
+  is_valid_dns_host, parse_client_hello_sni,
 };

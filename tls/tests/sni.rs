@@ -8,7 +8,7 @@ use core::{
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Arc};
 
 use hio_buf::BufPool;
-use hio_tls::{TlsAcceptor, TlsConnector, parse_client_hello_sni};
+use hio_tls::{TlsAcceptor, TlsConnector, is_valid_dns_host, parse_client_hello_sni};
 #[cfg(all(target_os = "linux", feature = "ktls"))]
 use hio_trait::AsKtlsFd;
 use hio_trait::{
@@ -342,7 +342,7 @@ fn sni_parser_rejects_invalid_dns_names_duplicates_and_trailing_bytes() {
   );
   assert!(overlong_host.len() > 253);
   let overlong_label = format!("{}.example.com", "a".repeat(64));
-  let invalid_hosts: [&[u8]; 12] = [
+  let invalid_hosts: [&[u8]; 16] = [
     b"bad\0.example.com",
     b"bad\n.example.com",
     b"bad name.example.com",
@@ -353,10 +353,19 @@ fn sni_parser_rejects_invalid_dns_names_duplicates_and_trailing_bytes() {
     b"-bad.example.com",
     b"bad-.example.com",
     b"*.example.com",
+    b"127.0.0.1",
+    b"0.0.0.0",
+    b"999.999.999.999",
+    b"12345",
     overlong_host.as_bytes(),
     overlong_label.as_bytes(),
   ];
   for raw in invalid_hosts {
+    assert!(
+      !is_valid_dns_host(raw),
+      "{:?}",
+      String::from_utf8_lossy(raw)
+    );
     let ext = build_server_name_ext(&[(0, raw)], &[]);
     assert_eq!(
       parse_client_hello_sni(&build_client_hello_raw_sni_ext(&ext)),
@@ -364,6 +373,15 @@ fn sni_parser_rejects_invalid_dns_names_duplicates_and_trailing_bytes() {
       "must reject invalid host {:?}",
       String::from_utf8_lossy(raw)
     );
+  }
+
+  for legal in [
+    b"localhost".as_slice(),
+    b"api.example.com".as_slice(),
+    b"123.example.com".as_slice(),
+    b"a.1-2".as_slice(),
+  ] {
+    assert!(is_valid_dns_host(legal));
   }
 
   // Max legal length (253 bytes, 63-byte labels) is accepted.

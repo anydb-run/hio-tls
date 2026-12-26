@@ -8,10 +8,10 @@ use core::str::from_utf8;
 
 /// Cap on a TLS ClientHello handshake message, framing excluded.
 pub(super) const MAX_CLIENT_HELLO: usize = 16 * 1024;
-/// Maximum byte length of a valid DNS `host_name` in TLS SNI (RFC 1035 / 6066).
-const MAX_SNI_HOST_LEN: usize = 253;
+/// Maximum byte length of a valid DNS `host_name` (RFC 1035 / 6066).
+const MAX_DNS_HOST_LEN: usize = 253;
 /// Maximum byte length of a single DNS label (RFC 1035).
-const MAX_SNI_LABEL_LEN: usize = 63;
+const MAX_DNS_LABEL_LEN: usize = 63;
 /// TLSPlaintext record content type for Handshake.
 const CONTENT_HANDSHAKE: u8 = 0x16;
 /// Handshake message type for ClientHello.
@@ -233,44 +233,58 @@ pub fn parse_client_hello_sni(mut body: &[u8]) -> Option<Box<str>> {
   sni
 }
 
-/// Whether `raw` is a valid ASCII DNS `host_name` for RFC 6066 SNI.
+/// Whether `raw` is a valid ASCII DNS hostname without a trailing dot.
 ///
 /// Enforces the 253-byte name limit, 63-byte label limit, non-empty labels
-/// (rejecting leading, trailing or consecutive dots), and ASCII LDH hostname
-/// syntax without control characters, whitespace, or leading/trailing hyphens.
-fn is_valid_sni_host(raw: &[u8]) -> bool {
-  if raw.is_empty() || raw.len() > MAX_SNI_HOST_LEN {
+/// (rejecting leading, trailing or consecutive dots), ASCII LDH hostname
+/// syntax without control characters, whitespace, or leading/trailing hyphens,
+/// and rejects an all-numeric final label (covering IPv4 literals such as
+/// `127.0.0.1`).
+#[must_use]
+pub fn is_valid_dns_host(raw: &[u8]) -> bool {
+  if raw.is_empty() || raw.len() > MAX_DNS_HOST_LEN {
     return false;
   }
   let mut label_len = 0usize;
   let mut prev_hyphen = false;
+  let mut label_all_digit = true;
   for &byte in raw {
     match byte {
       b'.' => {
-        if label_len == 0 || label_len > MAX_SNI_LABEL_LEN || prev_hyphen {
+        if label_len == 0 || label_len > MAX_DNS_LABEL_LEN || prev_hyphen {
           return false;
         }
         label_len = 0;
         prev_hyphen = false;
+        label_all_digit = true;
       }
-      b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => {
+      b'0'..=b'9' => {
         label_len += 1;
-        if label_len > MAX_SNI_LABEL_LEN {
+        if label_len > MAX_DNS_LABEL_LEN {
           return false;
         }
         prev_hyphen = false;
       }
+      b'a'..=b'z' | b'A'..=b'Z' => {
+        label_len += 1;
+        if label_len > MAX_DNS_LABEL_LEN {
+          return false;
+        }
+        prev_hyphen = false;
+        label_all_digit = false;
+      }
       b'-' => {
-        if label_len == 0 || label_len >= MAX_SNI_LABEL_LEN {
+        if label_len == 0 || label_len >= MAX_DNS_LABEL_LEN {
           return false;
         }
         label_len += 1;
         prev_hyphen = true;
+        label_all_digit = false;
       }
       _ => return false,
     }
   }
-  label_len > 0 && label_len <= MAX_SNI_LABEL_LEN && !prev_hyphen
+  label_len > 0 && label_len <= MAX_DNS_LABEL_LEN && !prev_hyphen && !label_all_digit
 }
 
 /// Parses RFC 6066 `ServerNameList` extension payload for `host_name`.
@@ -285,7 +299,7 @@ fn parse_server_name_ext(mut data: &[u8]) -> Option<Box<str>> {
     list = rest;
     let item = take_u16_slice(&mut list)?;
     if name_type == NAME_TYPE_HOST {
-      if host.is_some() || !is_valid_sni_host(item) {
+      if host.is_some() || !is_valid_dns_host(item) {
         return None;
       }
       host = Some(from_utf8(item).ok()?);
