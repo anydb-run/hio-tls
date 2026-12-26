@@ -129,6 +129,8 @@ pub struct CertStoreCfg {
   alpn_tcp: Vec<Vec<u8>>,
   /// ALPN list of the QUIC configuration.
   alpn_quic: Vec<Vec<u8>>,
+  /// Whether the TCP configuration enables kTLS secret extraction and disables TLS 1.3 tickets.
+  ktls: bool,
 }
 
 impl CertStoreCfg {
@@ -146,6 +148,7 @@ impl CertStoreCfg {
       sweep_interval: SWEEP_INTERVAL,
       alpn_tcp: Vec::new(),
       alpn_quic: Vec::new(),
+      ktls: false,
     }
   }
 
@@ -230,6 +233,21 @@ impl CertStoreCfg {
   pub fn with_alpn_quic(mut self, alpn: Vec<Vec<u8>>) -> Self {
     self.alpn_quic = alpn;
     self
+  }
+
+  /// Enables or disables kTLS server configuration (`enable_secret_extraction`
+  /// and disabled TLS 1.3 post-handshake tickets) on the TCP configuration.
+  #[must_use]
+  pub const fn with_ktls(mut self, ktls: bool) -> Self {
+    self.ktls = ktls;
+    self
+  }
+
+  /// Whether the TCP server configuration enables kTLS secret extraction.
+  #[inline]
+  #[must_use]
+  pub const fn ktls(&self) -> bool {
+    self.ktls
   }
 }
 

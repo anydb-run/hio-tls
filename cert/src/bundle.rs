@@ -50,8 +50,8 @@ pub fn prepare(bundle: CertBundle, cfg: &CertStoreCfg) -> Result<Prepared, CertE
   sha256.copy_from_slice(Sha256::hash(leaf.as_ref()).as_ref());
   let certified = SharedCfg::new(certified);
   let provider = SharedCfg::new(default_provider());
-  let tcp = build_cfg_with(&certified, &provider, cfg.alpn_tcp.clone())?;
-  let quic = build_cfg_with(&certified, &provider, cfg.alpn_quic.clone())?;
+  let tcp = build_cfg_with(&certified, &provider, cfg.alpn_tcp.clone(), cfg.ktls)?;
+  let quic = build_cfg_with(&certified, &provider, cfg.alpn_quic.clone(), false)?;
   Ok(Prepared {
     tcp,
     quic,
@@ -171,6 +171,7 @@ fn build_cfg_with(
   certified: &SharedCfg<CertifiedKey>,
   provider: &SharedCfg<CryptoProvider>,
   alpn: Vec<Vec<u8>>,
+  ktls: bool,
 ) -> Result<SharedCfg<ServerConfig>, CertError> {
   let mut cfg = server_cfg_builder_with(SharedCfg::clone(provider))?
     .with_no_client_auth()
@@ -178,6 +179,12 @@ fn build_cfg_with(
       certified,
     ))));
   cfg.alpn_protocols = alpn;
+  if ktls {
+    // kTLS needs the traffic secrets, and a TLS 1.3 ticket is a post-handshake
+    // record the kernel cannot hand back to userspace once it owns the socket.
+    cfg.enable_secret_extraction = true;
+    cfg.send_tls13_tickets = 0;
+  }
   Ok(SharedCfg::new(cfg))
 }
 
@@ -190,5 +197,5 @@ pub fn build_cfg(
   certified: &SharedCfg<CertifiedKey>,
   alpn: Vec<Vec<u8>>,
 ) -> Result<SharedCfg<ServerConfig>, CertError> {
-  build_cfg_with(certified, &SharedCfg::new(default_provider()), alpn)
+  build_cfg_with(certified, &SharedCfg::new(default_provider()), alpn, false)
 }
